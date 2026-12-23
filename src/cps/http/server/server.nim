@@ -194,7 +194,7 @@ proc currentExceptionOr(defaultMsg: string): string =
 proc currentHttp3ProtocolErrorCode(defaultCode: uint64 = H3ErrGeneralProtocol): uint64 =
   let ex = getCurrentException()
   if not ex.isNil and ex of Http3ProtocolViolation:
-    let h3 = cast[Http3ProtocolViolation](ex)
+    let h3 = (ref Http3ProtocolViolation)(ex)
     if h3.errorCode != 0'u64:
       return h3.errorCode
   defaultCode

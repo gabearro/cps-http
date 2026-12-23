@@ -120,6 +120,27 @@ proc newRewriteCtx(reqId, ppId, qpId: NimNode): RewriteCtx {.compileTime.} =
 # Handler body rewriting
 # ============================================================
 
+proc routeResponse(req: HttpRequest, status: int, body: sink string,
+                   headers: seq[(string, string)]): HttpResponseBuilder {.inline.} =
+  newResponse(status, body, headers)
+
+proc containsView(outer, inner: ByteView): bool {.inline.} =
+  # Check the extent without forming a pointer beyond the original span.
+  if inner.len > outer.len: return false
+  let base = cast[uint](outer.data)
+  let start = cast[uint](inner.data)
+  start >= base and start - base <= uint(outer.len - inner.len)
+
+proc routeResponse(req: HttpRequest, status: int, body: ByteView,
+                   headers: seq[(string, string)]): HttpResponseBuilder {.inline.} =
+  # A decoded parameter, a split path or a temporary can disappear as
+  # soon as the handler returns. Keep such bytes with the response.
+  # The HTTP/1 driver holds its request buffer through the pending write.
+  if body.len == 0 or (req.reader != nil and
+      (req.path.containsView(body) or req.body.containsView(body))):
+    return newResponse(status, body, headers)
+  newResponse(status, body.toString(), headers)
+
 proc rewriteHandlerBody(body: NimNode): NimNode =
   ## Recursively rewrite DSL sugar in handler bodies.
   if body.kind == nnkEmpty:
@@ -149,13 +170,13 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
         let code = body[1]
         let respBody = rewriteHandlerBody(body[2])
         return quote do:
-          return newResponse(`code`, `respBody`, `hdrsId`)
+          return routeResponse(`reqId`, `code`, `respBody`, `hdrsId`)
       elif body.len == 4:
         let code = body[1]
         let respBody = rewriteHandlerBody(body[2])
         let extraHdrs = rewriteHandlerBody(body[3])
         return quote do:
-          return newResponse(`code`, `respBody`, `hdrsId` & `extraHdrs`)
+          return routeResponse(`reqId`, `code`, `respBody`, `hdrsId` & `extraHdrs`)
       elif body.len == 2:
         let code = body[1]
         return quote do:
@@ -282,7 +303,7 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
         let loc = rewriteHandlerBody(body[1])
         let respBody = rewriteHandlerBody(body[2])
         return quote do:
-          return newResponse(201, `respBody`, `hdrsId` & @[("Location", `loc`)])
+          return routeResponse(`reqId`, 201, `respBody`, `hdrsId` & @[("Location", `loc`)])
 
     of "noContent":
       return quote do:
@@ -299,7 +320,7 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
       elif body.len == 2:
         let respBody = rewriteHandlerBody(body[1])
         return quote do:
-          return newResponse(400, `respBody`, `hdrsId`)
+          return routeResponse(`reqId`, 400, `respBody`, `hdrsId`)
 
     of "unauthorized":
       if body.len == 1:
@@ -308,7 +329,7 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
       elif body.len == 2:
         let respBody = rewriteHandlerBody(body[1])
         return quote do:
-          return newResponse(401, `respBody`, `hdrsId`)
+          return routeResponse(`reqId`, 401, `respBody`, `hdrsId`)
 
     of "forbidden":
       if body.len == 1:
@@ -317,7 +338,7 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
       elif body.len == 2:
         let respBody = rewriteHandlerBody(body[1])
         return quote do:
-          return newResponse(403, `respBody`, `hdrsId`)
+          return routeResponse(`reqId`, 403, `respBody`, `hdrsId`)
 
     of "serverError":
       if body.len == 1:
@@ -326,7 +347,7 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
       elif body.len == 2:
         let respBody = rewriteHandlerBody(body[1])
         return quote do:
-          return newResponse(500, `respBody`, `hdrsId`)
+          return routeResponse(`reqId`, 500, `respBody`, `hdrsId`)
 
     # --- File response helpers (Phase 2) ---
 
@@ -444,7 +465,7 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
         let code = body[1]
         let respBody = rewriteHandlerBody(body[2])
         return quote do:
-          return newResponse(`code`, `respBody`, `hdrsId`)
+          return routeResponse(`reqId`, `code`, `respBody`, `hdrsId`)
 
     # --- ETag helper for dynamic responses ---
 

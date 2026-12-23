@@ -863,7 +863,7 @@
     <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Match a request path against route segments. Returns (matched, params).
+    Match a path and retain the captured names and values in the result.
     
   </dd>
 </div>
@@ -876,7 +876,7 @@
     <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Match pre-split path parts against route segments. Avoids re-splitting.
+    Match an already split path. Keep both inputs alive while using the returned parameter views. Decoded values have their own storage.
     
   </dd>
 </div>
@@ -1383,7 +1383,7 @@
     <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Wrap handler with a timeout — returns 504 Gateway Timeout if handler doesn't complete within timeoutMs milliseconds.
+    Return 504 if a pending handler exceeds the response deadline. The handler can still finish its own work after a timeout.
     
   </dd>
 </div>
@@ -1423,7 +1423,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-08-31 16:23:41 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-22 14:39:30 UTC</small>
       </div>
     </div>
   </div>

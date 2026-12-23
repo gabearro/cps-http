@@ -10,6 +10,7 @@ import cps/runtime
 import cps/transform
 import cps/eventloop
 import cps/io/streams
+import cps/io/buffered
 import cps/io/tcp
 import cps/http/server/types
 import cps/http/server/http1 as http1_server
@@ -89,6 +90,42 @@ proc extractStatusCode(response: string): int =
     return parseInt(parts[1])
   return 0
 
+block testMiddlewareDeadlineLifetime:
+  let loop = getEventLoop()
+  let req = newOwnedRequest("GET", "/timer")
+  let deadline = timeoutMiddleware(60_000)
+  var source = completedFuture(newResponse(202, "ready"))
+  let serve: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] = source
+  for _ in 1 .. 2048:
+    let done = deadline(req, serve)
+    doAssert done.read().body == "ready"
+  doAssert loop.pendingTimerCount() == 0
+  for mode in ["success", "failure", "cancel"]:
+    source = newCpsFuture[HttpResponseBuilder]()
+    let pending = deadline(req, serve)
+    doAssert loop.pendingTimerCount() == 1 and not pending.finished
+    case mode
+    of "success":
+      source.complete(newResponse(201, "done"))
+      doAssert pending.read().body == "done"
+    of "failure":
+      let problem = newException(ValueError, "test deadline")
+      source.fail(problem)
+      doAssert pending.hasError and pending.getError() == problem
+    else:
+      pending.cancel()
+      doAssert pending.isCancelled and source.isCancelled
+    discard loop.poll()
+    doAssert loop.pendingTimerCount() == 0
+  source = newCpsFuture[HttpResponseBuilder]()
+  let timedOut = timeoutMiddleware(0)(req, serve)
+  discard loop.poll()
+  doAssert timedOut.read().statusCode == 504
+  source.complete(newResponse(200, "late"))
+  doAssert timedOut.read().statusCode == 504
+  doAssert loop.pendingTimerCount() == 0
+  echo "PASS: timeout middleware releases deadlines and ignores late replies"
+
 # ============================================================
 # Test 1: Basic GET route
 # ============================================================
@@ -106,6 +143,30 @@ block testBasicGet:
   assert extractBody(response) == "Hello World", "Body: " & extractBody(response)
   listener.close()
   echo "PASS: Basic GET route"
+
+when defined(nimAllocStats):
+  block testDirectDispatchAllocations:
+    # A prebuilt reply isolates the cost of matching the path and dispatching
+    # from the allocations the handler itself would normally make.
+    when declared(readBorrowed):
+      let reply = completedFuture(newResponse(200, "ok",
+        @[("Content-Type", "text/plain"), ("X-Request", "item-" & $42)]))
+    else:
+      let reply = completedFuture(newResponse(204))
+    let serve: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams):
+        CpsFuture[HttpResponseBuilder] =
+      doAssert pp["item"] == "42"
+      reply
+    let routes = Router(routes: @[
+      RouteEntry(meth: "GET", segments: parsePath("/items/{item}"), handler: serve)])
+    let req = newOwnedRequest("GET", "/items/42")
+    doAssert routes.dispatch(req) == reply
+    let before = getAllocStats()
+    for i in 0 ..< 100:
+      doAssert routes.dispatch(req) == reply
+    let cost = getAllocStats() - before
+    doAssert cost == default(AllocStats), "direct route matching allocated " & $cost
+    echo "PASS: Direct route dispatch borrows literals and skips fallback allocation"
 
 # ============================================================
 # Test 2: POST route with body
@@ -501,6 +562,26 @@ block testAsyncHandler:
   assert extractBody(response) == "delayed", "Body: " & extractBody(response)
   listener.close()
   echo "PASS: Async handler (cpsSleep)"
+
+block testOverlappingAsyncResponses:
+  # Retain all replies, then read them after subsequent handlers have returned.
+  # A copied response must still own the memory addressed by its body view.
+  let handler = router:
+    get "/lookup/{code}":
+      await cpsYield()
+      respond 200, "entry-" & pathParams["code"]
+
+  var pending: seq[CpsFuture[HttpResponseBuilder]]
+  for i in 100 ..< 132:
+    pending.add(handler(newOwnedRequest("GET", "/lookup/" & $i)))
+  var replies: seq[HttpResponseBuilder]
+  for fut in pending:
+    replies.add(runCps(fut))
+  pending.setLen(0)
+  for i, reply in replies:
+    doAssert reply.statusCode == 200
+    doAssert reply.body == "entry-" & $(100 + i)
+  echo "PASS: Overlapping async replies retain their own computed bodies"
 
 # ============================================================
 # Test 18: Multiple routes (method+path dispatch)
@@ -1240,6 +1321,357 @@ block testPass:
   assert resp.statusCode == 200
   assert resp.body == "plain data", "Got: " & resp.body
   echo "PASS: pass (next-route) control flow"
+
+block testResponseViewLifetime:
+  proc through(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+    next(req)
+  let direct = router:
+    get "/teams/{name}":
+      respond 200, pathParams["name"]
+    get "/search":
+      respond 200, queryParams["q"], @[("X-Scope", "search")]
+  let wrapped = router:
+    use through
+    get "/teams/{name}":
+      respond 200, pathParams["name"]
+    get "/search":
+      respond 200, queryParams["q"], @[("X-Scope", "search")]
+  # The parser and the route matcher own different byte ranges. Retain the
+  # replies after their requests, decoded parameters and split paths expire.
+  for handler in [direct, wrapped]:
+    var replies: seq[CpsFuture[HttpResponseBuilder]]
+    for i in 100 ..< 132:
+      for path in ["/teams/item-", "/teams/item%20", "/search?q=item+"]:
+        replies.add(handler(newOwnedRequest("GET", path & $i)))
+    for i, reply in replies:
+      let value = reply.read()
+      let prefix = if i mod 3 == 0: "item-" else: "item "
+      doAssert value.statusCode == 200 and value.body == prefix & $(100 + i div 3)
+      if i mod 3 == 2: doAssert value.headers == @[("X-Scope", "search")]
+  echo "PASS: DSL replies retain split, decoded and temporary request values"
+
+block testBorrowedTransportResponse:
+  # Only the connection driver can guarantee that an original request
+  # span stays alive throughout the response write.
+  let handler = router:
+    post "/echo/{name}":
+      respond 201, body()
+    get "/echo/{name}":
+      respond 200, pathParams["name"]
+  let transport = AsyncStream()
+  let reader = newBufferedReader(transport, 1024)
+  var payload = "body-"
+  payload.add "123"
+  let post = HttpRequest(meth: view("POST"), path: view("/echo/plain"),
+    reader: reader, stream: transport, body: view(payload))
+  let echo = handler(post).read()
+  doAssert echo.statusCode == 201 and echo.body.data == post.body.data
+  let plain = HttpRequest(meth: view("GET"), path: view("/echo/plain"),
+    reader: reader, stream: transport)
+  let suffix = handler(plain).read()
+  doAssert suffix.body == "plain" and suffix.body.data == plain.path[6 ..< plain.path.len].data
+  var saved: seq[HttpResponseBuilder]
+  for i in 100 ..< 132:
+    let path = "/echo/item%20" & $i
+    let encoded = HttpRequest(meth: view("GET"), path: view(path),
+      reader: reader, stream: transport)
+    saved.add handler(encoded).read()
+  for i, resp in saved: doAssert resp.body == "item " & $(i+100)
+  echo "PASS: raw request slices stay borrowed while decoded values survive the handler"
+
+block testMatchedParameterLifetime:
+  proc matchLocal(id: int): RouteParams =
+    let pattern = parsePath("/users/{id:int}/profile/{name}/{section?}")
+    let (ok, params) = matchRoute(pattern, "/users/" & $id & "/profile/a%2Bb/bio")
+    doAssert ok
+    params
+  var results: seq[RouteParams]
+  for i in 0 ..< 64: results.add matchLocal(100 + i)
+  for i, params in results:
+    doAssert params["id"] == $(100 + i)
+    doAssert params["name"] == "a+b" and params["section"] == "bio"
+  let optional = parsePath("/users/{id:int}/profile/{name}/{section?}")
+  let (ok, params) = matchRoute(optional, "/users/42/profile/a+b")
+  doAssert ok and params["name"] == "a b" and "section" notin params
+  let wildcard = parsePath("/space/{team}/*")
+  doAssert matchRoute(wildcard, "/space/green")[0]
+  doAssert matchRoute(wildcard, "/space/a+b/one/two")[1]["team"] == "a b"
+  doAssert not matchRoute(wildcard, "/space")[0]
+  doAssert not matchRoute(optional, "/users/foo/profile/a")[0]
+  echo "PASS: standalone matching retains captures and observes optional and wildcard suffixes"
+
+block testRouteContinuation:
+  # Synchronous and delayed passes must advance past the current route
+  # exactly once. A middleware on an earlier route keeps its priority.
+  for delayed in [false, true]:
+    for useMiddleware in [false, true]:
+      var events: seq[string]
+      let first = newCpsFuture[HttpResponseBuilder]()
+      let second = newCpsFuture[HttpResponseBuilder]()
+      let nextRoute = HttpResponseBuilder(control: rcPassRoute)
+      if not delayed: first.complete(nextRoute)
+      let through: Middleware = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+        events.add "middleware"
+        next(req)
+      let a: RouteHandler = proc(req: HttpRequest, path, query: RouteParams): CpsFuture[HttpResponseBuilder] =
+        events.add "first-" & path["id"].toString()
+        first
+      let b: RouteHandler = proc(req: HttpRequest, path, query: RouteParams): CpsFuture[HttpResponseBuilder] =
+        events.add "second-" & path["key"].toString() & query["q"].toString()
+        second
+      let plan = Router(routes: @[
+        RouteEntry(meth: "GET", segments: parsePath("/items/{id}"), handler: a,
+                   middlewares: (if useMiddleware: @[through] else: @[])),
+        RouteEntry(meth: "GET", segments: parsePath("/items/{key}"), handler: b)])
+      let output = plan.dispatch(newOwnedRequest("GET", "/items/42?q=z"))
+      if delayed:
+        doAssert not output.finished
+        first.complete(nextRoute)
+      doAssert not output.finished
+      let expected = if useMiddleware: @["middleware", "first-42", "second-42z"]
+                     else: @["first-42", "second-42z"]
+      doAssert events == expected, $events
+      second.complete(newResponse(206, "item-" & $42, @[("X-Item", "node-" & $75)]))
+      doAssert output.finished
+      var value = output.read()
+      doAssert value.statusCode == 206 and value.body == "item-42"
+      doAssert value.headers == @[("X-Item", "node-75")]
+      value.headers[0][1].add " changed"
+      doAssert second.read().headers == @[("X-Item", "node-75")]
+      doAssert events == expected
+  echo "PASS: immediate and delayed routes advance once through middleware"
+
+block testCancelledDirectHandler:
+  let running = newCpsFuture[HttpResponseBuilder]()
+  let serve: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams): CpsFuture[HttpResponseBuilder] =
+    running
+  let plan = Router(routes: @[
+    RouteEntry(meth: "GET", segments: parsePath("/delayed"), handler: serve),
+    RouteEntry(meth: "POST", segments: parsePath("/delayed"), handler: serve),
+    RouteEntry(meth: "GET", segments: parsePath("/other"), handler: serve)])
+  let response = plan.dispatch(newOwnedRequest("GET", "/delayed"))
+  doAssert not response.finished
+  response.cancel()
+  doAssert response.isCancelled and running.isCancelled
+  echo "PASS: cancellation still reaches a pending direct handler"
+
+block testCancelledMultiRoute:
+  let running = newCpsFuture[HttpResponseBuilder]()
+  var invoked = 0
+  let serve: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams): CpsFuture[HttpResponseBuilder] =
+    inc invoked
+    running
+  let plan = Router(routes: @[
+    RouteEntry(meth: "GET", segments: parsePath("/delayed"), handler: serve),
+    RouteEntry(meth: "GET", segments: parsePath("/{name}"), handler: serve)])
+  let response = plan.dispatch(newOwnedRequest("GET", "/delayed"))
+  response.cancel()
+  doAssert response.isCancelled and running.isCancelled and invoked == 1
+  echo "PASS: cancellation stops the active route before fallthrough"
+
+block testCancelledAfterPass:
+  let passLater = newCpsFuture[HttpResponseBuilder]()
+  let active = newCpsFuture[HttpResponseBuilder]()
+  var invoked = 0
+  let serve: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams): CpsFuture[HttpResponseBuilder] =
+    inc invoked
+    if invoked == 1: passLater else: active
+  let entry = RouteEntry(meth: "GET", segments: parsePath("/delayed"), handler: serve)
+  let response = Router(routes: @[entry, entry, entry]).dispatch(newOwnedRequest("GET", "/delayed"))
+  passLater.complete(passRouteResponse())
+  doAssert invoked == 2 and not response.finished
+  response.cancel()
+  doAssert response.isCancelled and active.isCancelled and invoked == 2
+  echo "PASS: cancellation after a delayed pass reaches the current handler"
+
+block testFinalPass:
+  for delayed in [false, true]:
+    for use404 in [false, true]:
+      for useMiddleware in [false, true]:
+        for strip in [tsbIgnore, tsbStrip]:
+          let pending = newCpsFuture[HttpResponseBuilder]()
+          var calls = 0
+          let decline: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams): CpsFuture[HttpResponseBuilder] =
+            inc calls
+            pending
+          let wrap: Middleware = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+            next(req)
+          let plan = Router(trailingSlash: strip, routes: @[
+            RouteEntry(meth: "GET", segments: parsePath("/once"), handler: decline,
+              middlewares: (if useMiddleware: @[wrap] else: @[]))])
+          if use404:
+            plan.notFoundHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+              completedFuture(newResponse(404, "custom"))
+          if not delayed: pending.complete(passRouteResponse())
+          let response = plan.dispatch(newOwnedRequest("GET", "/once/"))
+          if delayed: pending.complete(passRouteResponse())
+          let reply = response.read()
+          doAssert calls == 1 and reply.statusCode == 404 and reply.control == rcNone
+          doAssert reply.body == (if use404: "custom" else: "Not Found")
+          let wrongMethod = plan.dispatch(newOwnedRequest("PUT", "/once/")).read()
+          doAssert wrongMethod.statusCode == 405 and calls == 1
+  echo "PASS: the last pass reaches not found once, including delayed and stripped paths"
+
+block testLongDelayedRouteScan:
+  const count = 2048
+  var pending: CpsFuture[HttpResponseBuilder]
+  var calls = 0
+  let delayed: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams): CpsFuture[HttpResponseBuilder] =
+    inc calls
+    pending = newCpsFuture[HttpResponseBuilder]()
+    pending
+  for meth in ["GET", "HEAD"]:
+    let plan = Router()
+    for _ in 1 .. count:
+      plan.routes.add RouteEntry(meth: "GET", handler: delayed)
+    calls = 0
+    let response = plan.dispatch(newOwnedRequest(meth, "/"))
+    for i in 1 ..< count:
+      doAssert calls == i and not response.finished
+      let previous = pending
+      previous.complete(passRouteResponse())
+    doAssert calls == count and not response.finished
+    pending.complete(newResponse(202, "final"))
+    doAssert response.finished
+    let value = response.read()
+    doAssert value.statusCode == 202
+    if meth == "HEAD":
+      doAssert value.body.len == 0 and value.getResponseHeader("Content-Length") == "5"
+    else:
+      doAssert value.body == "final"
+  echo "PASS: delayed passes resume in order without recursive completion"
+
+block testEquivalentRouteOrder:
+  for useMiddleware in [false, true]:
+    let first: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams): CpsFuture[HttpResponseBuilder] =
+      completedFuture(newResponse(201, pp["user"].toString() & "|" & qp["ref"].toString()))
+    let second: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams): CpsFuture[HttpResponseBuilder] =
+      completedFuture(newResponse(200, "other"))
+    let wrap: Middleware = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+      next(req)
+    let plan = Router(routes: @[
+      RouteEntry(meth: "GET", segments: parsePath("/my team/{user}"), handler: first),
+      RouteEntry(meth: "GET", segments: parsePath("/{name}/{user}"), handler: second)])
+    if useMiddleware: plan.beforeMiddlewares = @[wrap]
+    for path in ["/my+team/one%2Ftwo?ref=a%2Bb", "/my%20team/one%2Ftwo/?ref=a%2Bb"]:
+      let response = plan.dispatch(newOwnedRequest("GET", path)).read()
+      doAssert response.statusCode == 201 and response.body == "one/two|a+b"
+  echo "PASS: escaped route literals retain their order and split before decoding"
+
+block testPendingExplicitHead:
+  let pending = newCpsFuture[HttpResponseBuilder]()
+  let serve: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams): CpsFuture[HttpResponseBuilder] =
+    pending
+  let plan = Router(routes: @[RouteEntry(meth: "HEAD", handler: serve)])
+  plan.beforeMiddlewares = @[Middleware(proc(req: HttpRequest, next: HttpHandler):
+      CpsFuture[HttpResponseBuilder] = next(req))]
+  let response = plan.dispatch(newOwnedRequest("HEAD", "/"))
+  pending.complete(newResponse(200, "", @[("Content-Length", "637")]))
+  doAssert response.read().getResponseHeader("Content-Length") == "637"
+  echo "PASS: delayed explicit HEAD retains its own response length"
+
+block testReentrantRouteCancellation:
+  let first = newCpsFuture[HttpResponseBuilder]()
+  let second = newCpsFuture[HttpResponseBuilder]()
+  var outer: CpsFuture[HttpResponseBuilder]
+  var calls = 0
+  let serve: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams): CpsFuture[HttpResponseBuilder] =
+    inc calls
+    if calls == 1: return first
+    outer.cancel()
+    second
+  let route = RouteEntry(meth: "GET", handler: serve)
+  let plan = Router(routes: @[route, route])
+  outer = plan.dispatch(newOwnedRequest("GET", "/"))
+  first.complete(passRouteResponse())
+  doAssert calls == 2 and outer.isCancelled and second.isCancelled
+  echo "PASS: cancellation during a pass reaches the handler being entered"
+
+block testRouteRecoveryOnPass:
+  let around: Middleware = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+    next(req)
+  for custom in [false, true]:
+    for cancelled in [false, true]:
+      for delayed in [false, true]:
+        var calls = 0
+        let first = newCpsFuture[HttpResponseBuilder]()
+        let second = newCpsFuture[HttpResponseBuilder]()
+        let handler: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams): CpsFuture[HttpResponseBuilder] =
+          inc calls
+          if calls == 1: first else: second
+        let route = RouteEntry(meth: "GET", handler: handler)
+        let plan = Router(routes: @[route, route], beforeMiddlewares: @[around])
+        let error = newException(ValueError, "test route recovery")
+        var recoveries = 0
+        if custom:
+          plan.errorHandler = proc(req: HttpRequest, err: ref CatchableError): CpsFuture[HttpResponseBuilder] =
+            doAssert err == error
+            inc recoveries
+            completedFuture(newResponse(422, "recovered"))
+        let response = plan.dispatch(newOwnedRequest("GET", "/"))
+        if delayed: first.complete(passRouteResponse())
+        if cancelled: second.cancel()
+        else: second.fail(error)
+        if not delayed: first.complete(passRouteResponse())
+        doAssert response.finished and calls == 2
+        if cancelled:
+          doAssert response.isCancelled and recoveries == 0
+        elif custom:
+          doAssert response.read().statusCode == 422 and recoveries == 1
+        else:
+          doAssert response.read().statusCode == 500 and recoveries == 0
+  echo "PASS: middleware preserves errors and cancellation after a delayed pass"
+
+block testTypedRoutesAgreeWithExtraction:
+  let accept: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams): CpsFuture[HttpResponseBuilder] =
+    completedFuture(newResponse(202, pp["v"].toString()))
+  let wrap: Middleware = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+    next(req)
+  for kind in ["int", "float", "bool"]:
+    let segments = parsePath("/find/{v:" & kind & "}")
+    let route = RouteEntry(meth: "GET", segments: segments, handler: accept)
+    let direct = Router(routes: @[route])
+    let wrapped = Router(routes: @[route], beforeMiddlewares: @[wrap])
+    for raw in ["0", "1", "4_2", "%34_2", "23a", "%2B7", "1.2e-3", "3e", "-", "FAlse",
+                "%54RUE", "t_r_ue", "Y", "n", "No", "yes", "off", "on", "none",
+                $high(int), $low(int), $high(int) & "0", $low(int) & "0"]:
+      let target = "/find/" & raw
+      let value = decodeUrl(raw)
+      var accepted = true
+      try:
+        case kind
+        of "int": discard parseInt(value)
+        of "float": discard parseFloat(value)
+        else: discard parseBool(value)
+      except ValueError:
+        accepted = false
+      let (matched, fields) = matchRoute(segments, target)
+      doAssert matched == accepted, kind & " " & raw
+      if matched: doAssert fields["v"] == value
+      let req = newOwnedRequest("GET", target & "?extra=1")
+      for plan in [direct, wrapped]:
+        let reply = plan.dispatch(req).read()
+        if accepted:
+          doAssert reply.statusCode == 202 and reply.body == value, kind & " " & raw
+        else:
+          doAssert reply.statusCode == 404, kind & " " & raw
+  echo "PASS: typed route matching agrees with extraction with or without middleware"
+
+block testLongImmediateRouteScan:
+  # No synchronous callback stack grows with the number of skipped routes.
+  let skip = completedFuture(HttpResponseBuilder(statusCode: -1))
+  let decline: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams):
+      CpsFuture[HttpResponseBuilder] = skip
+  let done = completedFuture(newResponse(204))
+  let accept: RouteHandler = proc(req: HttpRequest, pp, qp: RouteParams):
+      CpsFuture[HttpResponseBuilder] = done
+  let plan = Router()
+  for _ in 1 .. 2048:
+    plan.routes.add RouteEntry(meth: "GET", handler: decline)
+  plan.routes.add RouteEntry(meth: "GET", handler: accept)
+  let output = plan.dispatch(newOwnedRequest("GET", "/"))
+  doAssert output.read().statusCode == 204
+  echo "PASS: long runs of synchronous passes use a loop"
 
 # ============================================================
 # Test 46: halt shorthand

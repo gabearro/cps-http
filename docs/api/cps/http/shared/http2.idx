@@ -50,7 +50,7 @@ nim	sendSettingsAck	cps/http/shared/http2.html#sendSettingsAck,Http2Connection	p
 nim	sendWindowUpdate	cps/http/shared/http2.html#sendWindowUpdate,Http2Connection,uint32,uint32	proc sendWindowUpdate(conn: Http2Connection; streamId: uint32; increment: uint32): CpsVoidFuture		338
 nim	failAllStreams	cps/http/shared/http2.html#failAllStreams,Http2Connection,ref.CatchableError	proc failAllStreams(conn: Http2Connection; err: ref CatchableError)		358
 nim	processFrame	cps/http/shared/http2.html#processFrame,Http2Connection,Http2Frame	proc processFrame(conn: Http2Connection; frame: Http2Frame): seq[Http2Frame]		795
-nim	recvFrame	cps/http/shared/http2.html#recvFrame,Http2Connection	proc recvFrame(conn: Http2Connection): CpsFuture[Http2Frame]		2425
-nim	initConnection	cps/http/shared/http2.html#initConnection,Http2Connection,Http2Fingerprint	proc initConnection(conn: Http2Connection; h2fp: Http2Fingerprint = nil): CpsVoidFuture		2425
-nim	runReceiveLoop	cps/http/shared/http2.html#runReceiveLoop,Http2Connection	proc runReceiveLoop(conn: Http2Connection): CpsVoidFuture		2425
-nim	request	cps/http/shared/http2.html#request,Http2Connection,string,string,string,seq[],string,seq[string]	proc request(conn: Http2Connection; meth: string; path: string; authority: string;\n        headers: seq[(string, string)] = @[]; body: string = "";\n        pseudoHeaderOrder: seq[string] = @[]): CpsFuture[Http2Response]		2425
+nim	recvFrame	cps/http/shared/http2.html#recvFrame,Http2Connection	proc recvFrame(conn: Http2Connection): CpsFuture[Http2Frame]		2814
+nim	initConnection	cps/http/shared/http2.html#initConnection,Http2Connection,Http2Fingerprint	proc initConnection(conn: Http2Connection; h2fp: Http2Fingerprint = nil): CpsVoidFuture		2814
+nim	runReceiveLoop	cps/http/shared/http2.html#runReceiveLoop,Http2Connection	proc runReceiveLoop(conn: Http2Connection): CpsVoidFuture		2814
+nim	request	cps/http/shared/http2.html#request,Http2Connection,string,string,string,seq[],string,seq[string]	proc request(conn: Http2Connection; meth: string; path: string; authority: string;\n        headers: seq[(string, string)] = @[]; body: string = "";\n        pseudoHeaderOrder: seq[string] = @[]): CpsFuture[Http2Response]		2814

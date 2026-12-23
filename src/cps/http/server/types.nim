@@ -4,6 +4,8 @@
 ## HttpHandler, HttpServerConfig, HttpServer.
 
 import std/[strutils, nativesockets, tables, json, hashes]
+when not (defined(js) or defined(nimdoc) or defined(nimscript)):
+  from system/ansi_c import c_memchr
 import cps/private/platform
 import cps/runtime
 import cps/eventloop
@@ -80,7 +82,9 @@ type
     headers*: seq[(string, string)]
     body*: ByteView
     control*: ResponseControl
-    bodyStorage: string
+    # A response is copied through futures and middleware. Keep the bytes
+    # behind a stable owner so copying the view also retains its backing store.
+    bodyStorage: ref string
 
   HttpHandler* = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.}
 
@@ -292,7 +296,7 @@ proc cmpIgnoreCase*(a: ByteView, b: string): int {.inline.} =
 
 proc eqCaseInsensitive*(a: ByteView, b: string): bool {.inline.} =
   ## Test borrowed bytes and a string for ASCII case-insensitive equality.
-  a.cmpIgnoreCase(b) == 0
+  a.len == b.len and a.cmpIgnoreCase(b) == 0
 
 proc eqCaseInsensitive*(a, b: ByteView): bool {.inline.} =
   ## Test two borrowed views for ASCII case-insensitive equality.
@@ -309,23 +313,28 @@ proc startsWith*(v: ByteView, prefix: string): bool {.inline.} =
   true
 
 proc find*(v: ByteView, needle: char, start = 0): int {.inline.} =
-  ## Find a character without materializing the borrowed view.
-  for i in max(0, start) ..< v.len:
-    if v.data[i] == needle: return i
+  ## Find a byte in the remaining range, including embedded NULs.
+  let first = max(0, start)
+  if first >= v.len: return -1
+  when not declared(c_memchr):
+    for i in first ..< v.len:
+      if v.data[i] == needle: return i
+  else:
+    let hit = c_memchr(addr v.data[first], cint(needle), csize_t(v.len - first))
+    if hit != nil: return cast[int](hit) -% cast[int](v.data)
   -1
 
-proc find*(v: ByteView, needle: string, start = 0): int =
-  ## Find a string without materializing the borrowed view.
+proc find*(v: ByteView, needle: string, start = 0): int {.inline.} =
+  ## Search only within the borrowed bytes. No terminator is required.
   if needle.len == 0: return min(max(0, start), v.len)
-  if needle.len > v.len: return -1
   var i = max(0, start)
-  while i <= v.len - needle.len:
-    var matched = true
-    for j in 0 ..< needle.len:
-      if v.data[i + j] != needle[j]:
-        matched = false
-        break
-    if matched: return i
+  let last = v.len - needle.len
+  while i <= last:
+    i = v.find(needle[0], i)
+    if i < 0 or i > last: return -1
+    if needle.len == 1 or
+        equalMem(addr v.data[i + 1], unsafeAddr needle[1], needle.len - 1):
+      return i
     inc i
   -1
 
@@ -370,12 +379,8 @@ iterator items*(headers: HttpHeadersView): HttpHeaderView =
   of hhsRawHttp1:
     var pos = 0
     while pos < headers.raw.len:
-      var lineEnd = pos
-      while lineEnd + 1 < headers.raw.len and
-          not (headers.raw[lineEnd] == '\r' and headers.raw[lineEnd + 1] == '\n'):
-        inc lineEnd
-      if lineEnd + 1 >= headers.raw.len:
-        lineEnd = headers.raw.len
+      var lineEnd = headers.raw.find("\r\n", pos)
+      if lineEnd < 0: lineEnd = headers.raw.len
       var colon = pos
       while colon < lineEnd and headers.raw[colon] != ':': inc colon
       if colon < lineEnd:
@@ -405,16 +410,28 @@ proc `[]`*(headers: HttpHeadersView, index: int): HttpHeaderView =
     inc i
   raise newException(IndexDefect, "header index out of bounds")
 
-proc newResponse*(statusCode: int, body: string = "",
+proc clearBody*(resp: var HttpResponseBuilder) {.inline.} =
+  ## Release this response's ownership without changing other copies.
+  resp.body = ByteView()
+  resp.bodyStorage = nil
+
+proc setBody*(resp: var HttpResponseBuilder, body: sink string) {.inline.} =
+  ## Replace the body. Published storage may still be shared by other copies.
+  if body.len == 0:
+    resp.clearBody()
+  else:
+    var storage: ref string
+    new(storage)
+    storage[] = body
+    resp.bodyStorage = storage
+    resp.body = view(resp.bodyStorage[])
+
+proc newResponse*(statusCode: int, body: sink string = "",
                   headers: seq[(string, string)] = @[]): HttpResponseBuilder =
-  ## Create a new response.
-  result = HttpResponseBuilder(
-    statusCode: statusCode,
-    headers: headers,
-    bodyStorage: body,
-    control: rcNone
-  )
-  result.body = view(result.bodyStorage)
+  ## Create a response that owns its body across copies and asynchronous writes.
+  result = HttpResponseBuilder(statusCode: statusCode, headers: headers)
+  if body.len > 0:
+    result.setBody(body)
 
 proc newResponse*(statusCode: int, body: ByteView,
                   headers: seq[(string, string)] = @[]): HttpResponseBuilder =
@@ -424,16 +441,6 @@ proc newResponse*(statusCode: int, body: ByteView,
     headers: headers,
     body: body,
     control: rcNone)
-
-proc setBody*(resp: var HttpResponseBuilder, body: sink string) {.inline.} =
-  ## Replace a response body with owned storage and refresh its view.
-  resp.bodyStorage = body
-  resp.body = view(resp.bodyStorage)
-
-proc clearBody*(resp: var HttpResponseBuilder) {.inline.} =
-  ## Remove response body storage and reset its borrowed view.
-  resp.bodyStorage.setLen(0)
-  resp.body = ByteView()
 
 proc passRouteResponse*(headers: seq[(string, string)] = @[]): HttpResponseBuilder =
   ## Internal control response used by router `pass()`.

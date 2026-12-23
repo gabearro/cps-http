@@ -5,6 +5,7 @@
 
 import std/[strutils, tables]
 import cps/runtime
+import cps/eventloop
 import cps/transform
 import cps/io/streams
 import cps/io/tcp
@@ -34,12 +35,6 @@ type
   Http1SpecialHeader = enum
     h1hOther, h1hHost, h1hExpect, h1hConnection,
     h1hContentLength, h1hTransferEncoding
-
-const
-  H1Empty200KeepAliveResponse =
-    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
-  H1Empty200CloseResponse =
-    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
 proc classifySpecialHeader(name: ByteView): Http1SpecialHeader {.inline.} =
   ## Dispatch common semantic headers by length first. This keeps arbitrary
@@ -73,29 +68,6 @@ proc applyReadTimeout[T](fut: CpsFuture[T], timeoutMs: int): CpsFuture[T] {.inli
     return withTimeout(fut, timeoutMs)
   fut
 
-proc headerHasToken(value, token: string): bool =
-  ## Zero-allocation comma-separated token search (case-insensitive).
-  var i = 0
-  while i < value.len:
-    # Skip leading whitespace
-    while i < value.len and (value[i] == ' ' or value[i] == '\t'): inc i
-    let start = i
-    # Find end of token (next comma or end)
-    while i < value.len and value[i] != ',': inc i
-    # Trim trailing whitespace
-    var tokenEnd = i - 1
-    while tokenEnd >= start and (value[tokenEnd] == ' ' or value[tokenEnd] == '\t'): dec tokenEnd
-    let tokenLen = tokenEnd - start + 1
-    if tokenLen == token.len:
-      var match = true
-      for j in 0 ..< tokenLen:
-        if toLowerAscii(value[start + j]) != toLowerAscii(token[j]):
-          match = false
-          break
-      if match: return true
-    if i < value.len: inc i  # skip comma
-  false
-
 proc headerHasToken(value: ByteView, token: string): bool =
   var i = 0
   while i < value.len:
@@ -114,43 +86,6 @@ proc headerHasToken(value: ByteView, token: string): bool =
     if i < value.len: inc i
   false
 
-proc headersHaveToken(headers: openArray[(string, string)],
-                      name, token: string): bool =
-  for (k, v) in headers:
-    if eqCaseInsensitive(k, name) and headerHasToken(v, token):
-      return true
-  false
-
-proc headersContainName(headers: openArray[(string, string)], name: string): bool =
-  for (k, _) in headers:
-    if eqCaseInsensitive(k, name):
-      return true
-  false
-
-proc removeHeadersByName(headers: var seq[(string, string)], name: string) =
-  var i = 0
-  while i < headers.len:
-    if eqCaseInsensitive(headers[i][0], name):
-      headers.delete(i)
-    else:
-      inc i
-
-proc parseContentLengthValue(value: string, parsed: var int): bool =
-  if value.len == 0:
-    return false
-  for ch in value:
-    if ch notin Digits:
-      return false
-  let n =
-    try:
-      parseBiggestInt(value)
-    except ValueError:
-      return false
-  if n < 0 or n > BiggestInt(high(int)):
-    return false
-  parsed = int(n)
-  true
-
 proc parseContentLengthValue(value: ByteView, parsed: var int): bool =
   if value.len == 0: return false
   var n = 0
@@ -160,55 +95,6 @@ proc parseContentLengthValue(value: ByteView, parsed: var int): bool =
     if n > (high(int) - digit) div 10: return false
     n = n * 10 + digit
   parsed = n
-  true
-
-proc parseTransferEncodingTokens(value: string, tokens: var seq[string]): bool =
-  tokens.setLen(0)
-  if value.len == 0:
-    return false
-  for part in value.split(','):
-    let token = part.strip().toLowerAscii
-    if token.len == 0:
-      return false
-    if not isValidHeaderName(token):
-      return false
-    tokens.add token
-  # This implementation only supports pure chunked transfer-coding.
-  tokens.len == 1 and tokens[0] == "chunked"
-
-proc parseCommaTokens(value: string, tokens: var seq[string]): bool =
-  tokens.setLen(0)
-  if value.len == 0:
-    return false
-  for part in value.split(','):
-    let token = part.strip().toLowerAscii
-    if token.len == 0:
-      return false
-    if not isValidHeaderName(token):
-      return false
-    tokens.add token
-  tokens.len > 0
-
-proc parseHexChunkSize(token: string, parsed: var int): bool =
-  if token.len == 0:
-    return false
-  var n: uint64 = 0
-  for ch in token:
-    var v = 0'u64
-    if ch in {'0' .. '9'}:
-      v = uint64(ord(ch) - ord('0'))
-    elif ch in {'a' .. 'f'}:
-      v = uint64(ord(ch) - ord('a') + 10)
-    elif ch in {'A' .. 'F'}:
-      v = uint64(ord(ch) - ord('A') + 10)
-    else:
-      return false
-    if n > (uint64(high(int)) shr 4):
-      return false
-    n = (n shl 4) or v
-  if n > uint64(high(int)):
-    return false
-  parsed = int(n)
   true
 
 type
@@ -239,15 +125,8 @@ proc parseHeaderBlock(headerBlock: ByteView, config: HttpServerConfig): HeaderPa
   if headerBlock.len == 0:
     return HeaderParseResult(statusCode: 0)  # signals close
 
-  # Find the first \r\n to separate request line from headers
-  var lineEnd = 0
-  while lineEnd < headerBlock.len - 1:
-    if headerBlock[lineEnd] == '\r' and headerBlock[lineEnd + 1] == '\n':
-      break
-    inc lineEnd
-  if lineEnd >= headerBlock.len - 1:
-    # No \r\n found — whole block is request line with no headers
-    lineEnd = headerBlock.len
+  var lineEnd = headerBlock.find("\r\n")
+  if lineEnd < 0: lineEnd = headerBlock.len  # No header fields.
 
   let requestLineLen = lineEnd
   if config.maxRequestLineSize > 0 and requestLineLen > config.maxRequestLineSize:
@@ -292,14 +171,8 @@ proc parseHeaderBlock(headerBlock: ByteView, config: HttpServerConfig): HeaderPa
   let headersStart = lineEnd + 2
 
   while pos < headerBlock.len:
-    # Find end of this header line
-    var hEnd = pos
-    while hEnd < headerBlock.len - 1:
-      if headerBlock[hEnd] == '\r' and headerBlock[hEnd + 1] == '\n':
-        break
-      inc hEnd
-    if hEnd >= headerBlock.len - 1:
-      hEnd = headerBlock.len  # last line without trailing \r\n
+    var hEnd = headerBlock.find("\r\n", pos)
+    if hEnd < 0: hEnd = headerBlock.len
 
     let lineLen = hEnd - pos
     if lineLen == 0:
@@ -447,12 +320,7 @@ proc fillTo(reader: BufferedReader, needed, timeoutMs: int): CpsFuture[bool] {.c
   return true
 
 proc findBufferedCrlf(reader: BufferedReader, start: int): int {.inline.} =
-  var i = start
-  while i + 1 < reader.available:
-    if reader.bufferedChar(i) == '\r' and reader.bufferedChar(i + 1) == '\n':
-      return i
-    inc i
-  -1
+  view(reader.bufferData(), reader.available).find("\r\n", start)
 
 proc parseHexChunkSize(value: ByteView, parsed: var int): bool =
   var first = 0
@@ -478,7 +346,8 @@ proc parseHexChunkSize(value: ByteView, parsed: var int): bool =
 proc parseRequestResultWithBody(stream: AsyncStream, reader: BufferedReader,
                                 config: HttpServerConfig,
                                 remoteAddr: string,
-                                hdr: HeaderParseResult): CpsFuture[ParseRequestResult] {.cps.} =
+                                hdr: HeaderParseResult,
+                                firstFill: CpsFuture[bool] = nil): CpsFuture[ParseRequestResult] {.cps.} =
   ## Buffer the complete message once, then expose fields and body as views.
   ## Chunk framing is removed in place; no body strings or part sequences exist.
   if hdr.hasChunkedTransfer and hdr.sawContentLength:
@@ -502,6 +371,7 @@ proc parseRequestResultWithBody(stream: AsyncStream, reader: BufferedReader,
     while true:
       var lineEnd = reader.findBufferedCrlf(source)
       while lineEnd < 0:
+        let chunkScan = max(source, reader.available - 1)
         try:
           let filled = await reader.fillTo(reader.available + 1, config.readTimeoutMs)
           if not filled:
@@ -510,7 +380,7 @@ proc parseRequestResultWithBody(stream: AsyncStream, reader: BufferedReader,
           return ParseRequestResult(statusCode: 408, errBody: "Request Timeout")
         except CatchableError:
           return ParseRequestResult(closeConn: true)
-        lineEnd = reader.findBufferedCrlf(source)
+        lineEnd = reader.findBufferedCrlf(chunkScan)
 
       var chunkSize = 0
       let base = reader.bufferData()
@@ -522,6 +392,7 @@ proc parseRequestResultWithBody(stream: AsyncStream, reader: BufferedReader,
         while true:
           lineEnd = reader.findBufferedCrlf(source)
           while lineEnd < 0:
+            let trailerScan = max(source, reader.available - 1)
             try:
               let filled = await reader.fillTo(reader.available + 1, config.readTimeoutMs)
               if not filled:
@@ -530,7 +401,7 @@ proc parseRequestResultWithBody(stream: AsyncStream, reader: BufferedReader,
               return ParseRequestResult(statusCode: 408, errBody: "Request Timeout")
             except CatchableError:
               return ParseRequestResult(closeConn: true)
-            lineEnd = reader.findBufferedCrlf(source)
+            lineEnd = reader.findBufferedCrlf(trailerScan)
           if lineEnd == source:
             source += 2
             break
@@ -560,16 +431,19 @@ proc parseRequestResultWithBody(stream: AsyncStream, reader: BufferedReader,
         requestBytes = source
         break
 
-      if config.maxRequestBodySize > 0 and bodyLen + chunkSize > config.maxRequestBodySize:
+      if chunkSize > high(int) - source - 2 or
+          (config.maxRequestBodySize > 0 and chunkSize > config.maxRequestBodySize - bodyLen):
         return ParseRequestResult(statusCode: 413, errBody: "Payload Too Large")
-      try:
-        let filled = await reader.fillTo(source + chunkSize + 2, config.readTimeoutMs)
-        if not filled:
+      let chunkEnd = source + chunkSize + 2
+      if reader.available < chunkEnd:
+        try:
+          let filled = await reader.fillTo(chunkEnd, config.readTimeoutMs)
+          if not filled:
+            return ParseRequestResult(closeConn: true)
+        except TimeoutError:
+          return ParseRequestResult(statusCode: 408, errBody: "Request Timeout")
+        except CatchableError:
           return ParseRequestResult(closeConn: true)
-      except TimeoutError:
-        return ParseRequestResult(statusCode: 408, errBody: "Request Timeout")
-      except CatchableError:
-        return ParseRequestResult(closeConn: true)
       let current = reader.bufferData()
       if current[source + chunkSize] != '\r' or current[source + chunkSize + 1] != '\n':
         return ParseRequestResult(statusCode: 400, errBody: "Bad Request")
@@ -577,16 +451,21 @@ proc parseRequestResultWithBody(stream: AsyncStream, reader: BufferedReader,
         moveMem(addr current[destination], addr current[source], chunkSize)
       destination += chunkSize
       bodyLen += chunkSize
-      source += chunkSize + 2
+      source = chunkEnd
   else:
     bodyLen = hdr.parsedContentLength
-    if config.maxRequestBodySize > 0 and bodyLen > config.maxRequestBodySize:
-      return ParseRequestResult(statusCode: 413, errBody: "Payload Too Large")
     requestBytes += bodyLen
     try:
-      let filled = await reader.fillTo(requestBytes, config.readTimeoutMs)
-      if not filled:
-        return ParseRequestResult(closeConn: true)
+      # Resume the exact fill registered by the synchronous parser. A
+      # second read would compete with it for the same socket bytes.
+      if firstFill != nil:
+        let received = await applyReadTimeout(firstFill, config.readTimeoutMs)
+        if not received:
+          return ParseRequestResult(closeConn: true)
+      while reader.available < requestBytes:
+        let filled = await applyReadTimeout(reader.fillBuffer(), config.readTimeoutMs)
+        if not filled:
+          return ParseRequestResult(closeConn: true)
     except TimeoutError:
       return ParseRequestResult(statusCode: 408, errBody: "Request Timeout")
     except CatchableError:
@@ -604,8 +483,8 @@ proc processHeaderBlockPoll(headerBlock: ByteView, config: HttpServerConfig,
                             remoteAddr: string,
                             parsed: ptr ParseRequestResult): CpsFuture[ParseRequestResult] =
   ## Process a complete header block into a ParseRequestResult.
-  ## Returns nil with `parsed` populated for synchronous results. Body-bearing
-  ## requests return the future that will finish the remaining async work.
+  ## Returns nil when the complete request is available synchronously.
+  ## Otherwise the returned future drives the remaining I/O.
   if headerBlock.len == 0:
     parsed[] = ParseRequestResult(closeConn: true)
     return nil
@@ -618,30 +497,41 @@ proc processHeaderBlockPoll(headerBlock: ByteView, config: HttpServerConfig,
       parsed[] = ParseRequestResult(statusCode: hdr.statusCode, errBody: hdr.errBody)
     return nil
 
-  # Check if body reading is needed
-  let needsBody = hdr.hasChunkedTransfer or
-                  (hdr.sawContentLength and hdr.parsedContentLength > 0) or
-                  hdr.hasExpect100Continue
-  if needsBody:
+  # Validate the fixed size before reading more or acknowledging Expect.
+  # Offsets in hdr survive buffer growth. Construct views only after the
+  # last fill, including when a subsequent request is already buffered.
+  let bodyLen = hdr.parsedContentLength
+  if not hdr.hasChunkedTransfer and
+      (bodyLen > high(int) - hdr.requestBytes or
+       (config.maxRequestBodySize > 0 and bodyLen > config.maxRequestBodySize)):
+    parsed[] = ParseRequestResult(statusCode: 413, errBody: "Payload Too Large")
+    return nil
+  if hdr.hasChunkedTransfer or hdr.hasExpect100Continue:
     return parseRequestResultWithBody(stream, reader, config, remoteAddr, hdr)
 
-  # No body — fast path: return pre-completed future
-  let req = makeBorrowedRequest(stream, reader, config, remoteAddr, hdr, 0, 0)
+  let required = hdr.requestBytes + bodyLen
+  while reader.available < required:
+    let fill = reader.fillBuffer()
+    if not fill.finished() or fill.hasError():
+      return parseRequestResultWithBody(stream, reader, config, remoteAddr, hdr, fill)
+    if not fill.read():
+      parsed[] = ParseRequestResult(closeConn: true)
+      return nil
+
+  let req = makeBorrowedRequest(stream, reader, config, remoteAddr, hdr,
+                                hdr.requestBytes, bodyLen)
   parsed[] = ParseRequestResult(ok: true, req: req,
     hasConnectionClose: hdr.hasConnectionClose,
     hasConnectionKeepAlive: hdr.hasConnectionKeepAlive,
-    requestBytes: hdr.requestBytes)
+    requestBytes: required)
   return nil
 
-proc processHeaderBlock(headerBlock: ByteView, config: HttpServerConfig,
-                        stream: AsyncStream, reader: BufferedReader,
-                        remoteAddr: string): CpsFuture[ParseRequestResult] =
-  ## Compatibility wrapper for callers that always consume a Future.
-  var parsed: ParseRequestResult
-  result = processHeaderBlockPoll(
-    headerBlock, config, stream, reader, remoteAddr, addr parsed)
-  if result.isNil:
-    result = completedFuture(parsed)
+proc headerEndFrom(reader: BufferedReader, offset: int): int {.inline.} =
+  when compiles(reader.searchHeaderEndOffset(offset)):
+    reader.searchHeaderEndOffset(offset)
+  else:
+    # Compatibility with the 2.0.2 runtime.
+    reader.searchHeaderEndOffset()
 
 proc parseRequestPending(stream: AsyncStream, reader: BufferedReader,
                          config: HttpServerConfig,
@@ -659,8 +549,9 @@ proc parseRequestPending(stream: AsyncStream, reader: BufferedReader,
       return ParseRequestResult(statusCode: 408, errBody: "Request Timeout")
     except CatchableError:
       return ParseRequestResult(closeConn: true)
+  var scanFrom = 0
   while true:
-    let headerEnd = reader.searchHeaderEndOffset()
+    let headerEnd = reader.headerEndFrom(scanFrom)
     if headerEnd >= 0:
       var parsed: ParseRequestResult
       let headerBlock = view(reader.bufferData(), headerEnd)
@@ -673,6 +564,9 @@ proc parseRequestPending(stream: AsyncStream, reader: BufferedReader,
         statusCode: 431, errBody: "Request Header Fields Too Large")
     if reader.atEof():
       return ParseRequestResult(closeConn: true)
+    # Only a three-byte suffix can begin a delimiter split across reads.
+    # The relative offset survives compaction and buffer growth.
+    scanFrom = max(0, reader.available - 3)
     try:
       let filled = await applyReadTimeout(reader.fillBuffer(), config.readTimeoutMs)
       if not filled:
@@ -687,8 +581,8 @@ proc parseRequestResultPoll(stream: AsyncStream, reader: BufferedReader,
                             parsed: ptr ParseRequestResult): CpsFuture[ParseRequestResult] =
   ## Parse an HTTP/1.1 request. Avoids CPS env allocation for the common case
   ## and returns nil with `parsed` populated when it finishes synchronously.
-  # Ultra-fast path: parse directly from the connection buffer. Consumption is
-  # deferred until the response has completed, which leases all request views.
+  # The connection consumes bytes logically after parsing. The next fill
+  # or compaction waits for the response, keeping all borrowed views valid.
   var idx = reader.searchHeaderEndOffset()
   if idx >= 0:
     return processHeaderBlockPoll(
@@ -779,31 +673,34 @@ proc addView(s: var string, value: ByteView) {.inline.} =
   if value.len > 0:
     copyMem(addr s[oldLen], value.data, value.len)
 
-proc statusLine(code: int): string {.inline.} =
-  ## Return pre-computed status line prefix for common codes.
+proc addStatusLine(s: var string, code: int) {.inline.} =
+  ## Append uncommon status lines directly to the same header buffer.
   case code
-  of 200: "HTTP/1.1 200 OK\r\n"
-  of 201: "HTTP/1.1 201 Created\r\n"
-  of 204: "HTTP/1.1 204 No Content\r\n"
-  of 301: "HTTP/1.1 301 Moved Permanently\r\n"
-  of 302: "HTTP/1.1 302 Found\r\n"
-  of 304: "HTTP/1.1 304 Not Modified\r\n"
-  of 400: "HTTP/1.1 400 Bad Request\r\n"
-  of 404: "HTTP/1.1 404 Not Found\r\n"
-  of 405: "HTTP/1.1 405 Method Not Allowed\r\n"
-  of 500: "HTTP/1.1 500 Internal Server Error\r\n"
+  of 200: s.add "HTTP/1.1 200 OK\r\n"
+  of 201: s.add "HTTP/1.1 201 Created\r\n"
+  of 204: s.add "HTTP/1.1 204 No Content\r\n"
+  of 301: s.add "HTTP/1.1 301 Moved Permanently\r\n"
+  of 302: s.add "HTTP/1.1 302 Found\r\n"
+  of 304: s.add "HTTP/1.1 304 Not Modified\r\n"
+  of 400: s.add "HTTP/1.1 400 Bad Request\r\n"
+  of 404: s.add "HTTP/1.1 404 Not Found\r\n"
+  of 405: s.add "HTTP/1.1 405 Method Not Allowed\r\n"
+  of 500: s.add "HTTP/1.1 500 Internal Server Error\r\n"
   else:
-    var s = "HTTP/1.1 "
+    s.add "HTTP/1.1 "
     s.addInt(code)
     s.add ' '
     s.add statusMessage(code)
     s.add "\r\n"
-    s
 
-proc buildResponseInto(resp: HttpResponseBuilder, sendBody: bool,
-                       bodyLengthHint: int, output: var string) =
+proc buildResponseHead(resp: HttpResponseBuilder, sendBody: bool,
+                       bodyLengthHint: int, output: var string,
+                       closeAfter: var bool, http10 = false): ByteView =
+  ## Serialize the headers once and return the body permitted on the wire.
+  ## Both contiguous responses and scatter/gather writes use this decision.
   output.setLen(0)
   if not validateResponseHeaders(resp.headers):
+    closeAfter = true
     let body = "Internal Server Error"
     output.add "HTTP/1.1 500 Internal Server Error\r\nContent-Length: "
     output.addInt(body.len)
@@ -817,35 +714,46 @@ proc buildResponseInto(resp: HttpResponseBuilder, sendBody: bool,
   let representationLen =
     if bodyLengthHint >= 0: bodyLengthHint
     else: resp.body.len
-  let bodyStr: ByteView =
-    if noBody or resetContentNoPayload or not sendBody: ByteView()
-    else: resp.body
+  if sendBody and not noBody and not resetContentNoPayload:
+    result = resp.body
 
-  # Pre-allocate: status line + headers + body
-  output.add statusLine(resp.statusCode)
+  output.addStatusLine(resp.statusCode)
 
+  # A request that forces close overrides every Connection field. Fold
+  # this check into serialization without copying or editing the headers.
+  let forceClose = closeAfter
+  var sawConnection = false
   for (k, v) in resp.headers:
     if eqCaseInsensitive(k, "content-length") or eqCaseInsensitive(k, "transfer-encoding"):
       continue
+    if eqCaseInsensitive(k, "connection"):
+      if forceClose: continue
+      sawConnection = true
+      if headerHasToken(view(v), "close"): closeAfter = true
     output.add k
     output.add ": "
     output.add v
     output.add "\r\n"
-  if resetContentNoPayload:
-    output.add "Content-Length: 0\r\n"
-  elif not noBody:
+  if forceClose:
+    output.add "Connection: close\r\n"
+  elif http10 and not sawConnection:
+    output.add "Connection: keep-alive\r\n"
+  if noBody:
+    output.add "\r\n"
+  elif resetContentNoPayload or representationLen == 0:
+    output.add "Content-Length: 0\r\n\r\n"
+  else:
     output.add "Content-Length: "
     output.addInt(representationLen)
-    output.add "\r\n"
-
-  output.add "\r\n"
-  output.addView(bodyStr)
+    output.add "\r\n\r\n"
 
 proc buildResponseStringImpl(resp: HttpResponseBuilder,
                              sendBody: bool,
                              bodyLengthHint: int): string =
   result = newStringOfCap(256 + resp.body.len)
-  buildResponseInto(resp, sendBody, bodyLengthHint, result)
+  var closeAfter = false
+  let body = buildResponseHead(resp, sendBody, bodyLengthHint, result, closeAfter)
+  result.addView(body)
 
 proc buildResponseString*(resp: HttpResponseBuilder): string =
   ## Build the HTTP/1.1 response string from a response builder.
@@ -858,28 +766,54 @@ proc writeResponse*(stream: AsyncStream, resp: HttpResponseBuilder,
   let respStr = buildResponseStringImpl(resp, sendBody, bodyLengthHint)
   stream.write(respStr)
 
-proc writeResponseBuffered(stream: AsyncStream, resp: HttpResponseBuilder,
-                           output: var string, sendBody: bool = true,
-                           bodyLengthHint: int = -1): CpsVoidFuture =
-  let borrowBody = sendBody and resp.body.len > 0 and
-    not statusProhibitsBody(resp.statusCode) and
-    validateResponseHeaders(resp.headers)
-  if borrowBody:
-    buildResponseInto(resp, false, resp.body.len, output)
-    return stream.writevBorrowed(
-      addr output[0], output.len, resp.body.data, resp.body.len)
-  buildResponseInto(resp, sendBody, bodyLengthHint, output)
-  stream.writeBorrowed(addr output[0], output.len)
-
 proc headBodyLengthHint(resp: HttpResponseBuilder): int =
   ## For HEAD requests, extract Content-Length from headers if present
   ## (e.g. set by router HEAD auto-gen), else fall back to body length.
-  let clVal = resp.getResponseHeader("content-length")
-  if clVal.len > 0:
-    var parsed = 0
-    if parseContentLengthValue(clVal, parsed):
-      return parsed
+  for (key, value) in resp.headers:
+    if eqCaseInsensitive(key, "content-length"):
+      var parsed = 0
+      if parseContentLengthValue(view(value), parsed): return parsed
+      break
   resp.body.len
+
+proc writeConnectionResponse(stream: AsyncStream, parsed: ParseRequestResult,
+                              response: CpsFuture[HttpResponseBuilder],
+                              output: var string, closeAfter, stop: var bool): CpsVoidFuture =
+  # Keep the owning future in the connection frame through write completion.
+  # The writer only inspects the response, including its variable-size headers.
+  when declared(readBorrowed):
+    let resp {.cursor.} = response.readBorrowed()
+  else:
+    let resp = response.read()
+  if resp.control == rcHandled or resp.statusCode == 0:
+    stop = true  # A streaming or upgraded handler already wrote to the socket.
+    return cachedCompletedVoidFuture()
+  let http10 = parsed.req.httpVersion == "HTTP/1.0"
+  closeAfter = parsed.hasConnectionClose or (http10 and not parsed.hasConnectionKeepAlive)
+  let isHead = eqCaseInsensitive(parsed.req.meth, "HEAD")
+  let hint = if isHead: headBodyLengthHint(resp) else: -1
+  let body = buildResponseHead(resp, not isHead, hint, output, closeAfter, http10)
+  stream.writevBorrowed(addr output[0], output.len, body.data, body.len)
+
+proc waitForNextRequest(stream: AsyncStream, timeoutMs: int): CpsVoidFuture {.inline.} =
+  when declared(tcp.waitReadable):
+    return TcpStream(stream).waitReadable(timeoutMs)
+  else:
+    # Compatibility with the 2.0.2 runtime.
+    let ready = stream.waitReadableProc(stream)
+    if timeoutMs > 0: return withTimeout(ready, timeoutMs)
+    return ready
+
+# Bound the work on a connection when reads, handlers and writes
+# can all complete immediately, leaving no natural scheduling point.
+const MaxBufferedRequests = 32
+
+proc yieldPipeline(): CpsVoidFuture =
+  # Resume from the reactor queue so a continuously busy worker also
+  # collects new socket events and checks deadlines between batches.
+  let ready = newCpsVoidFuture()
+  getEventLoop().scheduleCallback(proc() = ready.complete())
+  ready
 
 proc handleHttp1Connection*(stream: AsyncStream, config: HttpServerConfig,
                             handler: HttpHandler,
@@ -892,116 +826,77 @@ proc handleHttp1Connection*(stream: AsyncStream, config: HttpServerConfig,
   let reader = newBufferedReader(stream, initialBufferBytes)
   var responseBuffer = newStringOfCap(256)
   var canCloseImmediately = false
+  var keepAlive = false
+  var bufferedRequests = 0
   while true:
-    var req: HttpRequest
-    var hasRequest = false
-    var closeConn = false
-    var parseErrStatus = 0
-    var parseErrBody = ""
+    # Reset both frame fields before waiting on an idle connection. A
+    # completed write no longer needs its response body or headers.
     var parsed: ParseRequestResult
-    let parsedFut = parseRequestResultPoll(stream, reader, config, remoteAddr, addr parsed)
-    if parsedFut != nil:
-      parsed = await parsedFut
-    if parsed.ok:
-      req = parsed.req
-      hasRequest = true
-      # Advance logical input now while retaining the leased bytes in-place.
-      # The next fill/compaction cannot happen until this handler completes.
-      reader.consumeBuffered(parsed.requestBytes)
-    elif parsed.statusCode != 0:
-      parseErrStatus = parsed.statusCode
-      parseErrBody = parsed.errBody
+    var response: CpsFuture[HttpResponseBuilder]
+    if reader.available > 0:
+      inc bufferedRequests
+      if bufferedRequests >= MaxBufferedRequests:
+        bufferedRequests = 0
+        await yieldPipeline()
     else:
-      closeConn = parsed.closeConn
-
-    if parseErrStatus != 0:
+      bufferedRequests = 0
+    # Pipelined bytes are already readable. Only plain TCP can rely on
+    # socket readiness here, since TLS may hold decrypted bytes internally.
+    if keepAlive and reader.available == 0 and not stream.closed and
+       stream of TcpStream and stream.waitReadableProc != nil:
+      # Await in the connection driver to avoid a speculative recv and
+      # the pending parser and buffer-fill callbacks on every idle gap.
       try:
-        await writeResponseBuffered(stream,
-          newResponse(parseErrStatus, parseErrBody, @[("Connection", "close")]),
-          responseBuffer)
+        await waitForNextRequest(stream, config.readTimeoutMs)
+      except TimeoutError:
+        parsed = ParseRequestResult(statusCode: 408, errBody: "Request Timeout")
+      except CatchableError:
+        parsed = ParseRequestResult(closeConn: true)
+
+    if parsed.statusCode == 0 and not parsed.closeConn:
+      var parsedFut = parseRequestResultPoll(stream, reader, config, remoteAddr, addr parsed)
+      if parsedFut != nil:
+        parsed = await parsedFut
+        parsedFut = nil
+    if parsed.statusCode != 0:
+      try:
+        # Serialize the temporary response before a pending write can outlive it.
+        await writeResponse(stream,
+          newResponse(parsed.statusCode, view(parsed.errBody), @[("Connection", "close")]))
       except CatchableError:
         discard
       break
-
-    if closeConn or not hasRequest:
+    if not parsed.ok:
       break
 
-    var resp: HttpResponseBuilder
+    # Keep one copy of the request in the parse result. Its borrowed bytes
+    # remain valid until the next fill, after the response has been sent.
+    reader.consumeBuffered(parsed.requestBytes)
     var wsHandlerFailure = false
     try:
-      resp = await handler(req)
+      response = handler(parsed.req)
+      await response
     except CatchableError:
-      if not req.context.isNil and req.context.getOrDefault("ws_upgraded") == "1":
+      if not parsed.req.context.isNil and parsed.req.context.getOrDefault("ws_upgraded") == "1":
         wsHandlerFailure = true
       else:
-        resp = newResponse(500, "Internal Server Error", @[("Connection", "close")])
+        response = completedFuture(
+          newResponse(500, "Internal Server Error", @[("Connection", "close")]))
 
     if wsHandlerFailure:
       break
 
-    if resp.control == rcHandled or resp.statusCode == 0:
-      break  # SSE/WS/chunked handler already wrote to stream
-
-    let reqClose = parsed.hasConnectionClose
-    let reqKeepAlive = parsed.hasConnectionKeepAlive
-    let shouldCloseAfterResponse = reqClose or (req.httpVersion == "HTTP/1.0" and not reqKeepAlive)
-    let isHeadRequest = eqCaseInsensitive(req.meth, "HEAD")
-    let plainOkResponse = resp.statusCode == 200 and resp.headers.len == 0 and
-                          not isHeadRequest
-    if shouldCloseAfterResponse and not plainOkResponse:
-      removeHeadersByName(resp.headers, "connection")
-      resp.headers.add(("Connection", "close"))
-    elif not headersContainName(resp.headers, "connection"):
-      if req.httpVersion == "HTTP/1.0":
-        if reqKeepAlive:
-          resp.headers.add(("Connection", "keep-alive"))
-        else:
-          resp.headers.add(("Connection", "close"))
-      else:
-        if reqClose:
-          resp.headers.add(("Connection", "close"))
-
-    var writeFailed = false
+    var closeAfter = false
+    var stop = false
     try:
-      # Common plain-response path: avoid header validation, iteration, and
-      # response mutation when no custom metadata is present.
-      if plainOkResponse:
-        if resp.body.len == 0:
-          if shouldCloseAfterResponse:
-            await stream.write(H1Empty200CloseResponse)
-          else:
-            await stream.write(H1Empty200KeepAliveResponse)
-        else:
-          responseBuffer.setLen(0)
-          responseBuffer.add "HTTP/1.1 200 OK\r\nContent-Length: "
-          responseBuffer.addInt(resp.body.len)
-          if shouldCloseAfterResponse:
-            responseBuffer.add "\r\nConnection: close\r\n\r\n"
-          else:
-            responseBuffer.add "\r\n\r\n"
-          await stream.writevBorrowed(
-            addr responseBuffer[0], responseBuffer.len,
-            resp.body.data, resp.body.len)
-      else:
-        if isHeadRequest:
-          let hint = headBodyLengthHint(resp)
-          await writeResponseBuffered(stream, resp, responseBuffer,
-            sendBody = false, bodyLengthHint = hint)
-        else:
-          await writeResponseBuffered(stream, resp, responseBuffer)
+      await writeConnectionResponse(stream, parsed, response, responseBuffer, closeAfter, stop)
     except CatchableError:
-      writeFailed = true
-    if writeFailed:
-      break
-
-    if shouldCloseAfterResponse:
+      stop = true
+    if stop: break
+    if closeAfter:
       canCloseImmediately = true
       break
-
-    # Respect explicit close from response.
-    if headersHaveToken(resp.headers, "connection", "close"):
-      canCloseImmediately = true
-      break
+    keepAlive = true
 
   if canCloseImmediately and stream of TcpStream:
     TcpStream(stream).closeImmediately()

@@ -3,7 +3,7 @@
 ## Tests HTTP/1.1 and HTTP/2 server functionality including
 ## plaintext and TLS modes.
 
-import std/[strutils, nativesockets, osproc, os]
+import std/[strutils, nativesockets, osproc, os, monotimes, times]
 from std/posix import Sockaddr_in, SockLen
 import cps/runtime
 import cps/transform
@@ -62,6 +62,255 @@ proc generateTestCert(): (string, string) =
     let exitCode = execCmd(cmd)
     assert exitCode == 0, "Failed to generate test certificate"
   result = (certFile, keyFile)
+
+block testPipelineProgress:
+  # No socket stalls, slow handlers or deferred writes provide a natural
+  # yield. Already queued work must run before the last request completes.
+  const count = 512
+  let loop = getEventLoop()
+  var requests: string
+  for i in 0 ..< count:
+    requests.add "GET /item/" & $i & " HTTP/1.1\r\nHost: local\r\n\r\n"
+  var supplied = false
+  var replies = 0
+  var atCallback, atTimer = -1
+  let stream = AsyncStream()
+  stream.readIntoProc = proc(s: AsyncStream, dest: pointer, cap: int): int =
+    if supplied: return 0
+    doAssert requests.len <= cap
+    copyMem(dest, unsafeAddr requests[0], requests.len)
+    supplied = true
+    requests.len
+  stream.writevBorrowedProc = proc(s: AsyncStream, head: pointer, headLen: int,
+                                   body: pointer, size: int): CpsVoidFuture =
+    let expected = "/item/" & $replies
+    doAssert headLen > 0 and size == expected.len
+    doAssert equalMem(body, unsafeAddr expected[0], size)
+    inc replies
+    cachedCompletedVoidFuture()
+  let respond: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    completedFuture(newResponse(200, req.path))
+  loop.scheduleCallback(proc() = atCallback = replies)
+  loop.registerTimer(0, proc() = atTimer = replies)
+  let work = handleHttp1Connection(stream,
+    HttpServerConfig(initialReadBufferBytes: requests.len), respond)
+  runCps(work)
+  doAssert stream.closed and replies == count
+  doAssert atCallback > 0 and atCallback < count
+  doAssert atTimer > 0 and atTimer < count
+  doAssert not loop.hasWork()
+  echo "PASS: a long pipeline yields to queued callbacks and timers in order"
+
+block testBufferedAndSplitBodies:
+  let cfg = HttpServerConfig(maxRequestBodySize: 4096, readTimeoutMs: 2000)
+  let body = repeat("a\0bc", 1024)
+  let hdr = "POST /inbox HTTP/1.1\r\nHost: local\r\nContent-Length: 4096\r\n\r\n"
+  for cutoff in [0, 511, 4096]:
+    let buffer = newBufferStream()
+    let stream = buffer.AsyncStream
+    let reader = newBufferedReader(stream, 256)
+    stream.write(hdr & body[0 ..< cutoff]).read()
+    let pending = http1_server.parseRequest(stream, reader, cfg)
+    if cutoff < body.len:
+      doAssert not pending.finished
+      stream.write(body[cutoff .. ^1]).read()
+    let parsed = runCps(pending)
+    doAssert parsed.path == "/inbox"
+    doAssert parsed.body == body
+    doAssert parsed.getHeader("Host") == "local"
+    stream.close()
+  let buffer = newBufferStream()
+  let stream = buffer.AsyncStream
+  let reader = newBufferedReader(stream, 8192)
+  stream.write(hdr.replace("4096", "4097") & body & "!").read()
+  try:
+    discard runCps(http1_server.parseRequest(stream, reader, cfg))
+    doAssert false, "Oversized body accepted"
+  except CatchableError as err:
+    doAssert err.msg == "Payload Too Large"
+  stream.close()
+  echo "PASS: Fixed-length requests survive splits, buffer growth and size limits"
+
+block testByteViewFind:
+  # Both ends of the slice have extra bytes in the original storage.
+  let storage = "xA\0A\r\r\n\xffB\r\n"
+  let part = view(storage)[1 .. ^3]
+  doAssert part.len == 8
+  doAssert part.find('x') == -1 and part.find("B\r") == -1
+  doAssert part.find('A', -9) == 0 and part.find('A', 1) == 2
+  doAssert part.find('\0') == 1 and part.find("\0A") == 1
+  doAssert part.find("\r\n") == 4 and part.find("\r\n", 5) == -1
+  doAssert part.find('\xff') == 6 and part.find("\xffB") == 6
+  doAssert part.find('B', high(int)) == -1
+  doAssert part.find("", -2) == 0 and part.find("", 9) == 8
+  doAssert default(ByteView).find('a') == -1
+  doAssert default(ByteView).find("") == 0
+
+block testFragmentedHeaderAndChunkLines:
+  # Exercise every split position, including the CRLF of the chunk extension
+  # and trailer. A borrowed view must refer to the final, grown buffer.
+  let value = repeat("value", 37)
+  let wire = "POST /data HTTP/1.1\r\nHost: test\r\nX-Long: " & value &
+    "\r\nTransfer-Encoding: chunked\r\n\r\n3;label=" & value &
+    "\r\nabc\r\n0\r\nX-Trailer: " & value & "\r\n\r\n"
+  for width in [1, 2, 3, 7, 23]:
+    let stream = newBufferStream().AsyncStream
+    let reader = newBufferedReader(stream, width)
+    runCps(stream.write(wire))
+    let parsed = runCps(http1_server.parseRequest(stream, reader, HttpServerConfig()))
+    doAssert parsed.getHeader("X-Long") == value
+    doAssert parsed.path == "/data" and parsed.body == "abc"
+    stream.close()
+  echo "PASS: Fragmented request headers, chunk extensions and trailers"
+
+block testFixedBodyReadError:
+  # A custom stream can fail an immediately completed body read. Preserve
+  # its timeout status just as when the underlying operation suspends.
+  let stream = AsyncStream()
+  var count = 0
+  stream.readProc = proc(s: AsyncStream, size: int): CpsFuture[string] =
+    inc count
+    if count == 1:
+      return completedFuture("POST /data HTTP/1.1\r\nHost: local\r\nContent-Length: 3\r\n\r\n")
+    return failedFuture[string](newException(streams.TimeoutError, "late body"))
+  let reader = newBufferedReader(stream, 512)
+  try:
+    discard runCps(http1_server.parseRequest(stream, reader, HttpServerConfig()))
+    doAssert false, "Expected body read timeout"
+  except CatchableError as err:
+    doAssert err.msg == "Request Timeout"
+  doAssert count == 2
+  stream.close()
+  echo "PASS: A failed immediate body read preserves its timeout status"
+
+block testKeepAliveResponseRelease:
+  # The connection owns both spans until the write completes. It should
+  # release the previous response before waiting for a new request.
+  const bodyBytes = 1024 * 1024
+  let writeGate = newCpsVoidFuture()
+  let idleGate = newCpsVoidFuture()
+  var bodyPtr: ptr UncheckedArray[char]
+  var supplied, waiting: bool
+  let conn = TcpStream()
+  conn.readIntoProc = proc(s: AsyncStream, dest: pointer, cap: int): int =
+    if supplied: return 0
+    supplied = true
+    let wire = "GET /report HTTP/1.1\r\nHost: local\r\n\r\n"
+    doAssert wire.len <= cap
+    copyMem(dest, unsafeAddr wire[0], wire.len)
+    wire.len
+  conn.writevBorrowedProc = proc(s: AsyncStream, head: pointer, headLen: int,
+                                 body: pointer, size: int): CpsVoidFuture =
+    doAssert headLen > 0 and size == bodyBytes
+    bodyPtr = cast[ptr UncheckedArray[char]](body)
+    writeGate
+  conn.waitReadableProc = proc(s: AsyncStream): CpsVoidFuture =
+    doAssert writeGate.finished
+    waiting = true
+    idleGate
+  proc report(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    completedFuture(newResponse(200, repeat('x', bodyBytes)))
+
+  let done = handleHttp1Connection(conn, HttpServerConfig(), report)
+  doAssert bodyPtr != nil and not waiting and not done.finished
+  for i in 0 ..< bodyBytes: doAssert bodyPtr[i] == 'x'
+  when defined(nimAllocStats) and not defined(useMalloc):
+    let pending = getOccupiedMem()
+  writeGate.complete()
+  doAssert waiting and not done.finished
+  when defined(nimAllocStats) and not defined(useMalloc):
+    let idle = getOccupiedMem()
+    if pending > bodyBytes and idle > 0:
+      doAssert pending - idle > bodyBytes div 2,
+        "an idle connection still retains the previous response"
+  idleGate.complete()
+  doAssert done.finished and conn.closed
+  done.read()
+  echo "PASS: Keep-alive releases a large response after the write completes"
+
+block testPendingResponseHeaders:
+  # Resume a delayed result into a delayed write. Drop the application
+  # reference before the transport reads either span.
+  let stream = AsyncStream()
+  var reply = newCpsFuture[HttpResponseBuilder]()
+  let writeGate = newCpsVoidFuture()
+  var headPtr, bodyPtr: pointer
+  var headBytes, bodyBytes: int
+  var sent = false
+  stream.readIntoProc = proc(s: AsyncStream, buf: pointer, size: int): int =
+    if sent: return 0
+    sent = true
+    let req = "GET /data HTTP/1.1\r\nHost: local\r\n\r\n"
+    doAssert size >= req.len
+    copyMem(buf, unsafeAddr req[0], req.len)
+    req.len
+  stream.writevBorrowedProc = proc(s: AsyncStream, head: pointer, hn: int,
+                                   body: pointer, bn: int): CpsVoidFuture =
+    headPtr = head
+    bodyPtr = body
+    headBytes = hn
+    bodyBytes = bn
+    writeGate
+  let done = handleHttp1Connection(stream, HttpServerConfig(),
+    proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] = reply)
+  doAssert not done.finished and headPtr == nil
+  let expected = "HTTP/1.1 201 Created\r\nX-Node: item-47\r\nContent-Length: 8192\r\n\r\n"
+  reply.complete(newResponse(201, repeat("x\0", 4096),
+    @[("X-Node", "item-" & $47)]))
+  reply = nil
+  doAssert not done.finished and not stream.closed
+  doAssert headBytes == expected.len and bodyBytes == 8192
+  doAssert equalMem(headPtr, unsafeAddr expected[0], expected.len)
+  for i in 0 ..< bodyBytes:
+    doAssert cast[ptr UncheckedArray[char]](bodyPtr)[i] == "x\0"[i mod 2]
+  writeGate.complete()
+  doAssert done.finished and stream.closed
+  done.read()
+  echo "PASS: a delayed response holds both spans through a delayed write"
+
+block testBorrowedByteSearch:
+  # Search a non-terminated subrange with repeated prefix bytes, embedded
+  # zero, a non-ASCII byte and a CRLF that straddles the end of the view.
+  let storage = "xababaz\0\xFF\r\nend\r\n"
+  let bytes = view(storage)[1 ..< storage.len - 1]
+  doAssert bytes.find('a', -1) == 0
+  doAssert bytes.find("abaz") == 2
+  doAssert bytes.find("aba", 1) == 2
+  doAssert bytes.find('\0') == 6 and bytes.find("\0\xFF") == 6
+  doAssert bytes.find('\xFF') == 7
+  doAssert bytes.find("\r\n") == 8
+  doAssert bytes.find("\r\n", 9) == -1
+  doAssert bytes.find("\r", bytes.len - 1) == bytes.len - 1
+  doAssert bytes.find('x', high(int)) == -1
+  doAssert bytes.find("", high(int)) == bytes.len
+  doAssert ByteView().find('x') == -1 and ByteView().find("") == 0
+  echo "PASS: Binary searches stay inside a borrowed view"
+
+block testResponseBodyOwnership:
+  let body = repeat("a\0b", 4096)
+  var original = newResponse(200, body)
+  let fut = newCpsFuture[HttpResponseBuilder]()
+  fut.complete(original)
+  original.setBody("replacement")
+  var copy = fut.read()
+  doAssert copy.body == body
+  copy.clearBody()
+  doAssert copy.body.len == 0
+  doAssert fut.read().body == body
+  doAssert original.body == "replacement"
+  original.setBody("")
+  doAssert original.body.len == 0
+  let borrowed = newResponse(200, view(body))
+  doAssert borrowed.body.data == view(body).data
+  when defined(nimAllocStats):
+    let before = getAllocStats()
+    for i in 0 ..< 100:
+      var another = fut.read()
+      doAssert another.body.len == body.len
+      another.clearBody()
+    let cost = getAllocStats() - before
+    doAssert cost == default(AllocStats), "copying response bodies allocated " & $cost
+  echo "PASS: Response copies retain their body across future reads and edits"
 
 # ============================================================
 # Test 1: HTTP/1.1 echo (plaintext)
@@ -171,6 +420,55 @@ block testH1KeepAlive:
   assert responses[2] == "msg2", "Response 2: " & responses[2]
   listener.close()
   echo "PASS: HTTP/1.1 keep-alive (3 requests on 1 connection)"
+
+block testKeepAliveBufferedAndIdle:
+  # Put two requests in one write. Waiting for socket readiness before
+  # consuming the second header would strand it until the idle timeout.
+  let listener = tcpListen("127.0.0.1", 0)
+  let port = getListenerPort(listener)
+  proc serve(l: TcpListener): CpsVoidFuture {.cps.} =
+    let client = await l.accept()
+    await handleHttp1Connection(client.AsyncStream,
+      HttpServerConfig(readTimeoutMs: 400), echoHandler)
+
+  proc exchange(p: int): CpsFuture[bool] {.cps.} =
+    let conn = await tcpConnect("127.0.0.1", p)
+    let reader = newBufferedReader(conn.AsyncStream)
+    await conn.AsyncStream.write(
+      "POST /one HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\na\0b" &
+      "GET /two HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    var lastSent: MonoTime
+    for path in ["/one", "/two", "/three"]:
+      if path == "/three":
+        # A new request must get a fresh idle interval, even when the
+        # previous interval's timer expires during that wait.
+        await cpsSleep(150)
+        lastSent = getMonoTime()
+        await conn.AsyncStream.write("GET /three HTTP/1.1\r\nHost: localhost\r\n\r\n")
+      let status = await reader.readLine()
+      doAssert status.startsWith("HTTP/1.1 200")
+      var sawPath = false
+      while true:
+        let line = await reader.readLine()
+        if line.len == 0: break
+        if line.toLowerAscii() == "x-path: " & path:
+          sawPath = true
+      doAssert sawPath
+      if path == "/one":
+        let echoed = await reader.readExact(3)
+        doAssert echoed == "a\0b"
+    let timeoutStatus = await reader.readLine()
+    doAssert timeoutStatus.startsWith("HTTP/1.1 408")
+    doAssert (getMonoTime() - lastSent).inMilliseconds >= 390
+    conn.AsyncStream.close()
+    return true
+
+  let served = serve(listener)
+  doAssert runCps(exchange(port))
+  runCps(served)
+  if served.hasError(): raise served.getError()
+  listener.close()
+  echo "PASS: HTTP/1.1 pipelined requests precede idle timeout"
 
 # ============================================================
 # Test 3: HTTP/1.1 POST with body
@@ -1702,6 +2000,88 @@ block testH1NoBodyStatusResponseFraming:
   assert split205.len == 2, "Malformed 205 raw response"
   assert split205[1].len == 0, "205 must not include a response body"
   echo "PASS: HTTP/1.1 no-body status response framing"
+
+block testHttp10KeepAlive:
+  let listener = tcpListen("127.0.0.1", 0)
+  let port = getListenerPort(listener)
+  let cached = completedFuture(newResponse(200))
+  proc answer(req: HttpRequest): CpsFuture[HttpResponseBuilder] = cached
+  proc serve(l: TcpListener): CpsVoidFuture {.cps.} =
+    let client = await l.accept()
+    await handleHttp1Connection(client.AsyncStream,
+      HttpServerConfig(readTimeoutMs: 2000), answer)
+  proc exchange(p: int): CpsFuture[string] {.cps.} =
+    let conn = await tcpConnect("127.0.0.1", p)
+    await conn.AsyncStream.write(
+      "GET /first HTTP/1.0\r\nConnection: keep-alive\r\n\r\n" &
+      "GET /second HTTP/1.0\r\nConnection: close\r\n\r\n")
+    var reply = ""
+    while true:
+      let data = await conn.AsyncStream.read(4096)
+      if data.len == 0: break
+      reply.add(data)
+    conn.AsyncStream.close()
+    return reply
+  let served = serve(listener)
+  let wire = runCps(exchange(port))
+  runCps(served)
+  if served.hasError(): raise served.getError()
+  listener.close()
+  doAssert wire == buildResponseString(newResponse(200, "", @[("Connection", "keep-alive")])) &
+                   buildResponseString(newResponse(200, "", @[("Connection", "close")]))
+  doAssert cached.read().headers.len == 0
+  echo "PASS: HTTP/1.0 keep-alive and close leave cached responses unchanged"
+
+block testPipelinedResponseFraming:
+  # Compare the live connection with buildResponseString. A forbidden body
+  # would otherwise become a prefix of the following response.
+  let listener = tcpListen("127.0.0.1", 0)
+  let port = getListenerPort(listener)
+  proc answer(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    if req.path == "/head":
+      return completedFuture(newResponse(200, "ignored", @[("Content-Length", "00023")]))
+    if req.path == "/overflow":
+      return completedFuture(newResponse(200, "ignored", @[("Content-Length", $high(int) & "0")]))
+    if req.path == "/last":
+      return completedFuture(newResponse(201, "end\0here", @[("X-Item", "yes")]))
+    completedFuture(newResponse(parseInt(req.path.toString()[1 .. ^1]), "omit"))
+
+  proc serve(l: TcpListener): CpsVoidFuture {.cps.} =
+    let client = await l.accept()
+    await handleHttp1Connection(client.AsyncStream,
+      HttpServerConfig(readTimeoutMs: 2000), answer)
+
+  proc exchange(p: int): CpsFuture[string] {.cps.} =
+    let conn = await tcpConnect("127.0.0.1", p)
+    await conn.AsyncStream.write(
+      "GET /204 HTTP/1.1\r\nHost: local\r\n\r\n" &
+      "GET /205 HTTP/1.1\r\nHost: local\r\n\r\n" &
+      "GET /304 HTTP/1.1\r\nHost: local\r\n\r\n" &
+      "HEAD /head HTTP/1.1\r\nHost: local\r\n\r\n" &
+      "HEAD /overflow HTTP/1.1\r\nHost: local\r\n\r\n" &
+      "GET /last HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
+    var reply = ""
+    while true:
+      let data = await conn.AsyncStream.read(4096)
+      if data.len == 0: break
+      reply.add(data)
+    conn.AsyncStream.close()
+    return reply
+
+  var expected = ""
+  for status in [204, 205, 304]:
+    expected.add buildResponseString(newResponse(status, "omit"))
+  expected.add "HTTP/1.1 200 OK\r\nContent-Length: 23\r\n\r\n"
+  expected.add "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n"
+  expected.add buildResponseString(newResponse(201, "end\0here",
+    @[("X-Item", "yes"), ("Connection", "close")]))
+  let served = serve(listener)
+  let wire = runCps(exchange(port))
+  runCps(served)
+  if served.hasError(): raise served.getError()
+  listener.close()
+  doAssert wire == expected, "Unexpected bytes in pipelined responses: " & wire.escape()
+  echo "PASS: Pipelined response framing matches the selected body length"
 
 # ============================================================
 # Test 28: HTTP/1.1 client HEAD request parsing

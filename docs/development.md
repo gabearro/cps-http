@@ -28,6 +28,46 @@ the selected handler. The protocol writer normalizes response framing before
 bytes are sent. Keep routing concerns out of wire parsers and keep protocol
 state out of middleware.
 
+## Request and response lifetimes
+
+The HTTP/1 driver advances the reader after parsing a request. It keeps
+the bytes in place until the response write completes. Use `toString` or
+`toSeq` to retain request data beyond the handler. The next request can
+start from pipelined bytes already in the buffer. Idle plain TCP connections
+wait for socket readiness. A transport with its own buffers checks those
+buffers before waiting. Fragmented headers, chunk extensions and trailers
+resume the delimiter scan at the last possible split, even if a fill moved
+the buffer. A completed write releases the response before the connection
+waits for the next request.
+
+`newResponse` with a string and `setBody` keep owned bytes alive across
+future reads and middleware copies. Replacing or clearing one response
+leaves other copies intact. The `ByteView` overload borrows its input.
+Keep the backing storage alive and unchanged until the write finishes.
+
+The connection frame keeps the handler's result future alive while
+writing. The router and writer can inspect the completed headers in
+place. Middleware that changes a response should still use `read()` for
+a private value. A route that calls `pass()` continues with the next
+eligible route. Middleware on an earlier route runs before any later
+handler, including when a handler suspends. If the final matching
+handler passes, dispatch continues to the not-found handler. A method
+with no matching handler for an otherwise valid path still returns 405.
+
+The HTTP/1 driver processes up to 32 consecutive buffered requests before
+giving the reactor a turn. Already buffered bytes never require a new
+socket readiness event. This keeps callbacks and timers moving even
+when a long sequence of reads, handlers and writes finish synchronously.
+
+The timeout middleware returns a finished result directly. For a pending
+handler it cancels the timer on completion. Cancelling the response
+cancels the pending handler. A deadline still returns 504 and a late
+completion cannot change that reply.
+
+The string builder and the socket writer share HTTP/1 framing. The writer
+can send a header and a borrowed body in one operation. It uses the same
+body suppression rules for HEAD, informational responses, 204, 205 and 304.
+
 ## Invariants
 
 - A parser never consumes bytes belonging to the next request or frame.
@@ -56,6 +96,7 @@ helpers still need a useful contract; a macro name is not its documentation.
 nimble checkDocs
 nimble docs
 nimble test
+nim c -r --mm:arc -d:release -d:nimAllocStats benchmarks/bench_http1_processing.nim
 ```
 
 The generated Nim API reference is committed under `docs/api`; open
@@ -63,3 +104,8 @@ The generated Nim API reference is committed under `docs/api`; open
 
 Run protocol interop after changing HPACK, QPACK, TLS negotiation, or QUIC
 integration. Run the benchmark adapter only after correctness tests pass.
+
+The HTTP/1 processing benchmark uses an in-memory stream and cached handler
+results. It checks the response bytes and measures elapsed time and
+allocations for individual requests and pipelined batches. Measure real
+sockets separately to include client and scheduler delays.

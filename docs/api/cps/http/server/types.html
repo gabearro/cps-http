@@ -314,8 +314,8 @@
   <li><a class="reference" href="#newResponse%2Cint%2CByteView%2Cseq%5B%5D" title="newResponse(statusCode: int; body: ByteView;
             headers: seq[(string, string)] = @[]): HttpResponseBuilder">newResponse(statusCode: int; body: ByteView;
             headers: seq[(string, string)] = @[]): HttpResponseBuilder</a></li>
-<li><a class="reference" href="#newResponse%2Cint%2Cstring%2Cseq%5B%5D" title="newResponse(statusCode: int; body: string = &quot;&quot;;
-            headers: seq[(string, string)] = @[]): HttpResponseBuilder">newResponse(statusCode: int; body: string = &quot;&quot;;
+<li><a class="reference" href="#newResponse%2Cint%2Csinkstring%2Cseq%5B%5D" title="newResponse(statusCode: int; body: sink string = &quot;&quot;;
+            headers: seq[(string, string)] = @[]): HttpResponseBuilder">newResponse(statusCode: int; body: sink string = &quot;&quot;;
             headers: seq[(string, string)] = @[]): HttpResponseBuilder</a></li>
 
 </ul>
@@ -732,7 +732,7 @@ Borrow a decoder-owned header field sequence.</p>
     <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Remove response body storage and reset its borrowed view.
+    Release this response's ownership without changing other copies.
     
   </dd>
 </div>
@@ -821,16 +821,16 @@ Borrow a decoder-owned header field sequence.</p>
     <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Find a character without materializing the borrowed view.
+    Find a byte in the remaining range, including embedded NULs.
     
   </dd>
 </div>
 <div id="find,ByteView,string,int">
-  <dt><pre><span class="Keyword">proc</span> <a href="#find%2CByteView%2Cstring%2Cint"><span class="Identifier">find</span></a><span class="Other">(</span><span class="Identifier">v</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a><span class="Other">;</span> <span class="Identifier">needle</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">;</span> <span class="Identifier">start</span> <span class="Other">=</span> <span class="DecNumber">0</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">int</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
-    <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dt><pre><span class="Keyword">proc</span> <a href="#find%2CByteView%2Cstring%2Cint"><span class="Identifier">find</span></a><span class="Other">(</span><span class="Identifier">v</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a><span class="Other">;</span> <span class="Identifier">needle</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">;</span> <span class="Identifier">start</span> <span class="Other">=</span> <span class="DecNumber">0</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">int</span> {.<span class="Identifier">inline</span><span class="Other">,</span> <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Find a string without materializing the borrowed view.
+    Search only within the borrowed bytes. No terminator is required.
     
   </dd>
 </div>
@@ -1029,13 +1029,13 @@ Borrow a decoder-owned header field sequence.</p>
     
   </dd>
 </div>
-<div id="newResponse,int,string,seq[]">
-  <dt><pre><span class="Keyword">proc</span> <a href="#newResponse%2Cint%2Cstring%2Cseq%5B%5D"><span class="Identifier">newResponse</span></a><span class="Other">(</span><span class="Identifier">statusCode</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <span class="Identifier">string</span> <span class="Other">=</span> <span class="StringLit">&quot;&quot;</span><span class="Other">;</span>
+<div id="newResponse,int,sinkstring,seq[]">
+  <dt><pre><span class="Keyword">proc</span> <a href="#newResponse%2Cint%2Csinkstring%2Cseq%5B%5D"><span class="Identifier">newResponse</span></a><span class="Other">(</span><span class="Identifier">statusCode</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <span class="Identifier">sink</span> <span class="Identifier">string</span> <span class="Other">=</span> <span class="StringLit">&quot;&quot;</span><span class="Other">;</span>
                  <span class="Identifier">headers</span><span class="Other">:</span> <span class="Identifier">seq</span><span class="Other">[</span><span class="Other">(</span><span class="Identifier">string</span><span class="Other">,</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">]</span> <span class="Other">=</span> <span class="Operator">@</span><span class="Other">[</span><span class="Other">]</span><span class="Other">)</span><span class="Other">:</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a> {.
     <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Create a new response.
+    Create a response that owns its body across copies and asynchronous writes.
     
   </dd>
 </div>
@@ -1095,7 +1095,7 @@ Borrow a decoder-owned header field sequence.</p>
     <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Replace a response body with owned storage and refresh its view.
+    Replace the body. Published storage may still be shared by other copies.
     
   </dd>
 </div>
@@ -1302,7 +1302,7 @@ Borrow a decoder-owned header field sequence.</p>
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-08-31 16:23:44 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-22 14:39:34 UTC</small>
       </div>
     </div>
   </div>

@@ -38,12 +38,12 @@ var globalConnectionCount: int = 0
 proc countingHandler(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.cps.} =
   ## Handler that returns request count info. Each connection to the server
   ## increments the global counter, which the handler returns.
-  return newResponse(200, "ok", @[("X-Request-Path", req.path)])
+  return newResponse(200, "ok", @[("X-Request-Path", req.path.toString())])
 
 proc closeHandler(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.cps.} =
   ## Handler that sends Connection: close to prevent keep-alive.
   return newResponse(200, "closed",
-    @[("Connection", "close"), ("X-Request-Path", req.path)])
+    @[("Connection", "close"), ("X-Request-Path", req.path.toString())])
 
 # Accept loop that counts connections
 proc countingAcceptLoop(l: TcpListener, cfg: HttpServerConfig,

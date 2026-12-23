@@ -57,7 +57,7 @@ proc expectRequestRejectedWithCode(server: server_http3.Http3ServerSession,
       raised = true
       let err = fut.getError()
       if not err.isNil and err of server_http3.Http3ProtocolViolation:
-        let h3 = cast[server_http3.Http3ProtocolViolation](err)
+        let h3 = (ref server_http3.Http3ProtocolViolation)(err)
         gotCode = h3.errorCode
   except server_http3.Http3ProtocolViolation as e:
     raised = true
@@ -933,7 +933,7 @@ block testServerRejectsEmptyRequestStreamAtFin:
       raised = true
       let err = fut.getError()
       if not err.isNil and err of server_http3.Http3ProtocolViolation:
-        let h3 = cast[server_http3.Http3ProtocolViolation](err)
+        let h3 = (ref server_http3.Http3ProtocolViolation)(err)
         gotCode = h3.errorCode
   except server_http3.Http3ProtocolViolation as e:
     raised = true
