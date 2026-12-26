@@ -38,7 +38,13 @@ const
 block descriptions:
   let sdp = parseWebRtcSdp(Description)
   doAssert sdp.maxMessage == 65536 and sdp.sctpPort == 5000 and sdp.bundled
-  doAssert sdp.candidates.len == 1
+  doAssert sdp.candidates.len == 1 and sdp.icePaceMs == 50
+  let paced = Description.replace("a=group:", "a=ice-pacing:75\r\na=group:")
+  doAssert parseWebRtcSdp(paced).icePaceMs == 75
+  doAssert parseWebRtcSdp(paced.replace("pacing:75", "pacing:9999999999")).icePaceMs == 9_999_999_999'i64
+  for bad in ["", "-1", "1.5", "10000000000", "10\r\na=ice-pacing:75"]:
+    rejects: validateWebRtcSdp(paced.replace("pacing:75", "pacing:" & bad))
+  rejects: validateWebRtcSdp(Description & "a=ice-pacing:10\r\n")
   let unlimited = parseWebRtcSdp(Description & "a=max-message-size:0\r\n")
   doAssert unlimited.maxMessage == WebRtcMaxMessage
   let legacy = Description.replace("UDP/DTLS/SCTP webrtc-datachannel", "DTLS/SCTP 5000")
@@ -46,6 +52,15 @@ block descriptions:
   doAssert parseWebRtcSdp(legacy).legacy
   validateWebRtcSdp(Description.replace("\r\n", "\n"))
   validateWebRtcSdp(Description.replace(Host, "anonymous.local"))
+  for ip in ["anonymous.local", "10.1.2.3", "172.20.1.2", "192.168.3.2",
+             "100.64.0.1", "fd12::1"]:
+    let hidden = Description.replace(Host, ip)
+    doAssert parseWebRtcSdp(hidden, publicOnly = true).candidates.len == 0
+    rejects: validateWebRtcSdp(hidden.replace("typ host", "typ srflx"), publicOnly = true)
+  for ip in ["::1", "169.254.1.2", "192.0.2.1", "198.18.100.1", "2001:db8::1"]:
+    rejects: validateWebRtcSdp(Description.replace(Host, ip), publicOnly = true)
+  rejects: validateWebRtcSdp(Description.replace(Host, "8.8.8.8"), publicOnly = true,
+      candidateFilter = proc(ip: string, port: int): bool = false)
   rejects: validateWebRtcSdp(Description, publicOnly = true)
   rejects: validateWebRtcSdp(Description, candidateFilter =
       proc(ip: string, port: int): bool = port != 40507)
@@ -95,11 +110,13 @@ proc connectPair(host = Host): tuple[left, right: WebRtcStream] =
   try:
     let offer = runCps(left.localDescription())
     doAssert "a=setup:actpass" in offer and "a=end-of-candidates" in offer
+    doAssert parseWebRtcSdp(offer).icePaceMs == 10
     doAssert offer == runCps(left.localDescription())
     let answerFuture = right.localDescription()
     right.setRemoteDescription(offer)
     let answer = runCps(answerFuture)
     doAssert "a=setup:active" in answer
+    doAssert parseWebRtcSdp(answer).icePaceMs == 10
     left.setRemoteDescription(answer)
     check(left.waitOpen())
     check(right.waitOpen())
@@ -206,6 +223,80 @@ block failurePaths:
   right.close()
   echo "PASS: WebRTC setup abort, timeout, privacy and fingerprint refusal"
 
+proc checkReentrantCancellation() =
+  # A user callback may run before the internal cancellation callback. It
+  # cannot replace a cancelled waiter or restart a cancelled negotiation.
+  let loop = getEventLoop()
+  let responder = newWebRtcStream(false, bindIp = Host)
+  let opened = responder.waitOpen()
+  var secondOpen: CpsVoidFuture
+  opened.addCallback(proc() = secondOpen = responder.waitOpen())
+  opened.cancel()
+  for i in 1..4: discard loop.poll()
+  doAssert opened.isCancelled and secondOpen != nil and secondOpen.hasError
+  doAssert loop.userIoHandleCount == 0 and loop.pendingTimerCount == 0
+  for withOffer in [false, true]:
+    let supplyOffer = withOffer
+    let peer = newWebRtcStream(false, bindIp = Host)
+    let answer = peer.localDescription()
+    var secondAnswer: CpsFuture[string]
+    answer.addCallback(proc() =
+      if supplyOffer:
+        try: peer.setRemoteDescription(Description)
+        except WebRtcError: discard
+      secondAnswer = peer.localDescription()
+    )
+    answer.cancel()
+    for i in 1..4: discard loop.poll()
+    doAssert answer.isCancelled and secondAnswer != nil and secondAnswer.hasError
+    doAssert loop.userIoHandleCount == 0 and loop.pendingTimerCount == 0
+
+checkReentrantCancellation()
+echo "PASS: reentrant cancellation cannot restart WebRTC negotiation"
+
+proc checkFilterFailure() =
+  let caller = newWebRtcStream(true, bindIp = Host)
+  var deny = false
+  let peer = newWebRtcStream(false, bindIp = Host,
+    candidateFilter = proc(ip: string, port: int): bool =
+      if deny: raise newException(ValueError, "policy temporarily unavailable")
+      true)
+  try:
+    rejects: peer.setRemoteDescription("malformed")
+    peer.setRemoteDescription(runCps(caller.localDescription()))
+    let answer = runCps(peer.localDescription())
+    deny = true
+    caller.setRemoteDescription(answer)
+    rejects: check(peer.waitOpen().withTimeout(2000))
+  finally:
+    caller.abort()
+    peer.abort()
+  for i in 1..4: discard getEventLoop().poll()
+  doAssert getEventLoop().stats.callbackErrors == 0
+  doAssert getEventLoop().userIoHandleCount == 0 and getEventLoop().pendingTimerCount == 0
+
+checkFilterFailure()
+echo "PASS: invalid SDP is retryable and runtime ICE policy exceptions fail setup"
+
+when defined(testWebRtcMt):
+  proc checkWorkerDuplicate() =
+    let (left, right) = connectPair()
+    try:
+      let answer = runCps(right.localDescription())
+      let rejected = spawnBlocking(proc(): bool {.gcsafe.} =
+        {.cast(gcsafe).}:
+          try: left.setRemoteDescription(answer)
+          except WebRtcError: return true
+      )
+      doAssert runCps(rejected.withTimeout(2000))
+      check(left.write("ok"))
+      doAssert right.readAll(2) == "ok"
+    finally:
+      left.abort()
+      right.abort()
+  checkWorkerDuplicate()
+  echo "PASS: rejecting a duplicate answer from a worker preserves the channel"
+
 proc abortDuringSetup(port: int, cancel: bool) =
   # Reserve a loopback sink so a real gathering/checking timeout cannot race
   # a reply. Neither operation should survive an explicit close.
@@ -249,6 +340,25 @@ proc closeCycles(repetitions: int) =
       doAssert loop.stats.callbackErrors == 0
   finally:
     sink.close()
+
+block closeAfterNegotiation:
+  # No application write was accepted. An outstanding one-byte DCEP ACK
+  # must not extend the socket lifetime when a peer disappears immediately.
+  let (left, right) = connectPair()
+  left.abort()
+  right.close()
+  let loop = getEventLoop()
+  for turn in 1..3: discard loop.poll()
+  doAssert loop.userIoHandleCount == 0
+  echo "PASS: closing directly after setup retires control-only channels"
+
+block oneByteClose:
+  # A single payload byte still receives normal graceful drain semantics.
+  let (left, right) = connectPair()
+  check(right.write("x"))
+  right.close()
+  doAssert left.readAll(1) == "x"
+  left.close()
 
 closeCycles(2)
 echo "PASS: closing pending WebRTC operations releases every handle and timer"

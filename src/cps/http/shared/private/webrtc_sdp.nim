@@ -1,7 +1,7 @@
 ## Non-trickle SDP for one reliable WebRTC data channel (RFCs 8841 and 8842).
 ## ICE uses only the parsed candidate list. Neither c= nor o= is a dial target.
 
-import std/[strutils, sysrand]
+import std/[net, strutils, sysrand]
 import cps/io/streams
 import ./webrtc_ice
 
@@ -22,6 +22,7 @@ type
     ufrag*, password*, fingerprint*, setup*, mid*: string
     candidates*: seq[string]
     sctpPort*: uint16
+    icePaceMs*: int64
     maxMessage*: int
     bundled*, legacy*: bool
 
@@ -60,14 +61,27 @@ proc mdnsHost(line: string): bool =
     parts[5].len in 1..5 and parts[5].allCharsInSet(Digits) and
     parseInt(parts[5]) in 1..65535 and parts[6] == "typ" and parts[7] == "host"
 
+proc privateHost(candidate: IceCandidate): bool =
+  # Native peers behind NAT can disclose a private host in place of mDNS.
+  # Treat only RFC 1918, carrier-grade NAT and IPv6 unique-local hosts as
+  # hidden. Nothing here authorizes contacting the advertised address.
+  if candidate.kind != "host": return false
+  let address = parseIpAddress(candidate.ip)
+  if address.family == IpAddressFamily.IPv6:
+    return (address.address_v6[0] and 0xfe) == 0xfc
+  let v4 = address.address_v4
+  v4[0] == 10 or (v4[0] == 172 and v4[1].int in 16..31) or
+    (v4[0] == 192 and v4[1] == 168) or (v4[0] == 100 and v4[1].int in 64..127)
+
 proc parseWebRtcSdp*(sdp: string, publicOnly = false,
                      candidateFilter: WebRtcCandidateFilter = nil): WebRtcDescription =
   ## Validate the offer/answer envelope and retain eligible numeric UDP
   ## candidates. Ignore TCP and unknown extensions in mixed browser offers.
   if sdp.len notin 1..MaxWebRtcSdpBytes: invalid()
   result.maxMessage = 65_536
+  result.icePaceMs = DefaultIcePaceMs
   var lineCount, candidateCount, legacyPort: int
-  var media, hasMdns, hasMessageSize: bool
+  var media, hasHiddenHost, hasMessageSize, hasIcePace: bool
   var bundleMid: string
   for raw in sdp.split('\n'):
     inc lineCount
@@ -97,6 +111,12 @@ proc parseWebRtcSdp*(sdp: string, publicOnly = false,
       case attribute
       of "ice-ufrag": result.ufrag.assignOnce(value)
       of "ice-pwd": result.password.assignOnce(value)
+      of "ice-pacing":
+        # RFC 8839 §5.5 defines a session-level value of 1–10 digits.
+        if media or hasIcePace or value.len notin 1..10 or not value.allCharsInSet(Digits):
+          invalid()
+        hasIcePace = true
+        result.icePaceMs = parseBiggestInt(value)
       of "fingerprint":
         let pair = value.splitWhitespace()
         if pair.len != 2: invalid()
@@ -133,9 +153,12 @@ proc parseWebRtcSdp*(sdp: string, publicOnly = false,
         let candidate = line[2 .. ^1]
         let parsed = parseIceCandidate(candidate)
         if parsed.port == 0:
-          hasMdns = hasMdns or mdnsHost(candidate)
-        elif (not publicOnly or publicIceAddress(parsed.ip)) and
-             (candidateFilter == nil or candidateFilter(parsed.ip, parsed.port)) and
+          hasHiddenHost = hasHiddenHost or mdnsHost(candidate)
+        elif publicOnly and not publicIceAddress(parsed.ip):
+          # Discard this endpoint. Only an authenticated check from an
+          # allowed public source can then establish a peer-reflexive pair.
+          hasHiddenHost = hasHiddenHost or privateHost(parsed)
+        elif (candidateFilter == nil or candidateFilter(parsed.ip, parsed.port)) and
              candidate notin result.candidates:
           result.candidates.add(candidate)
       else: discard
@@ -148,7 +171,7 @@ proc parseWebRtcSdp*(sdp: string, publicOnly = false,
   if bundleMid.len > 0:
     if bundleMid != result.mid: invalid()
     result.bundled = true
-  if result.candidates.len == 0 and not hasMdns:
+  if result.candidates.len == 0 and not hasHiddenHost:
     raise newException(WebRtcError, "No eligible WebRTC ICE candidates")
 
 proc validateWebRtcSdp*(sdp: string, publicOnly = false,
@@ -167,6 +190,7 @@ proc localWebRtcSdp*(description: WebRtcDescription, publicOnly: bool): string =
   var tlsId: string
   for i in 8..23: tlsId.add(toHex(random[i], 2))
   result = "v=0\r\no=- " & $(sessionId shr 1) & " 2 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
+  result.add("a=ice-pacing:" & $PreferredIcePaceMs & "\r\n")
   if description.bundled:
     result.add("a=group:BUNDLE " & description.mid & "\r\n")
   if description.legacy:

@@ -6,6 +6,20 @@ The Nim transport handles UDP ICE checks, SCTP and DCEP. It uses OpenSSL 3 for D
 
 When a burst of UDP packets is lost, the SCTP sender retries the oldest missing packet on timeout. It then uses acknowledgements to send the remaining missing packets in order as the congestion window opens. Late acknowledgements cancel pending retries. This follows the timeout recovery procedure in [RFC 9260 section 6.3.3](https://www.rfc-editor.org/rfc/rfc9260.html#section-6.3.3).
 
+## Connection and transfer timing
+
+The ICE agent waits up to 2.5 seconds for STUN responses. Once it has a public mapping, it gives redundant servers 150 ms to respond. It allows another 500 ms when a local address family still needs a public candidate. CPS proposes a 10 ms check interval with `a=ice-pacing`. A peer that omits the attribute keeps the 50 ms default. Concurrent agents share a 5 ms minimum between checks. See [RFC 8445 section 14.2](https://www.rfc-editor.org/rfc/rfc8445.html#section-14.2).
+
+On a sustained stream the receiver can acknowledge two consecutive full packets together, waiting at most 4 ms for the second. It responds immediately during startup, on gaps and at message boundaries. The sender adjusts its queue to keep up with the congestion window. The congestion window and peer's advertised window still limit transmission.
+
+To benchmark a data channel, run the loopback test with a one-way delay in milliseconds and a size in MiB.
+
+```sh
+nim c -d:release -r benchmarks/bench_webrtc_channel.nim 25 8
+```
+
+The example adds 50 ms round-trip delay. It checks every byte and reports channel setup, time to the first 128 KiB after the write starts, subsequent throughput and datagram counts in each direction. The test uses no external tracker or STUN server.
+
 ## Choose a signaling channel
 
 Use `newWebRtcClient` and `acceptWebRtcOffer` when you already have a way to exchange SDP, such as a WebTorrent tracker. For a CPS HTTP endpoint, use `connectWebRtc` and `answerWebRtcRequest`. Both approaches gather a complete description before sending it.

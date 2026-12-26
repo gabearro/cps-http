@@ -88,7 +88,184 @@ proc gatherWithLoss() =
   doAssert "127.0.0.1" notin candidates[0]
   echo "PASS: CPS DNS, STUN retry, response matching and public-only signaling"
 
-proc pair(ip: string, controllingA, controllingB: bool, hidden = false) =
+proc gatherResolved() =
+  # Synthetic DNS answers and replies only. A healthy first address should
+  # finish without waiting for or sending to its spare. A silent one should
+  # not prevent a public mapping on the second address.
+  for useAlternate in [false, true]:
+    let a = newIceAgent(true, @[], "127.0.0.1", true)
+    defer: a.close()
+    a.openLocal("127.0.0.1")
+    a.phase = gathering
+    let gathering = newCpsFuture[seq[string]]()
+    a.gatherFuture = gathering
+    let before = nowMs()
+    a.probeResolved(a.sockets[0], ["::1", "invalid", "8.8.8.8", "8.8.8.8",
+                                   "127.0.0.1", "8.8.4.4", "1.1.1.1"], 3478)
+    doAssert a.paths.len == 2
+    let primary = a.paths[0]
+    let alternate = a.paths[1]
+    doAssert primary.remote.ip == "8.8.8.8" and primary.due == 0
+    doAssert alternate.remote.ip == "8.8.4.4" and alternate.due >= before + StunAlternateMs
+    doAssert alternate.transaction != primary.transaction
+    primary.attempts = 1
+    if useAlternate: alternate.attempts = 1
+    let chosen = if useAlternate: alternate else: primary
+    a.acceptResponse(chosen, bindingResponse(chosen.transaction, "8.8.8.8", 10303))
+    doAssert gathering.finished and a.paths.len == 0 and a.phase == ready
+    let rows = gathering.read()
+    doAssert rows.len == 1 and rows[0].endsWith("8.8.8.8 10303 typ srflx raddr 0.0.0.0 rport 0")
+  echo "PASS: bounded, staggered STUN DNS failover cancels only its redundant probe"
+
+proc gatherTail() =
+  # Keep the sockets silent and deliver a matching synthetic response to
+  # each chosen path. Check deadlines directly, independent of host load.
+  let first = newUdpSocket()
+  let second = newUdpSocket()
+  let third = newUdpSocket()
+  defer:
+    for sock in [first, second, third]: sock.close()
+  var servers: seq[string]
+  for sock in [first, second, third]:
+    sock.bindAddr("127.0.0.1", 0)
+    servers.add("stun:127.0.0.1:" & $sock.localPort())
+  let a = newIceAgent(true, servers, "127.0.0.1", true)
+  defer: a.close()
+  let gathering = a.gather()
+  let original = a.deadline
+  eventually(a.paths.len == 3 and a.paths[2].attempts > 0)
+  let privatePath = a.paths[0]
+  a.acceptResponse(privatePath, bindingResponse(privatePath.transaction, "10.0.0.1", 10300))
+  doAssert a.deadline == original and a.candidates.len == 0
+  let publicPath = a.paths[0]
+  let before = nowMs()
+  a.acceptResponse(publicPath, bindingResponse(publicPath.transaction, "8.8.8.8", 10301))
+  doAssert a.deadline in before + GatherTailMs .. nowMs() + GatherTailMs
+  doAssert not gathering.finished and a.paths.len == 1
+  let rows = runCps(gathering)
+  doAssert rows.len == 1 and rows[0].endsWith("8.8.8.8 10301 typ srflx raddr 0.0.0.0 rport 0")
+  doAssert a.paths.len == 0 and a.phase == ready
+  echo "PASS: silent redundant STUN server cannot hold a public offer open"
+
+proc gatherSlowerFamily() =
+  let v4 = newUdpSocket()
+  let v6 = newUdpSocket(AF_INET6)
+  defer:
+    v4.close()
+    v6.close()
+  v4.bindAddr("127.0.0.1", 0)
+  v6.bindAddr("::1", 0)
+  var probes = 0
+  v6.onRecv(1500, proc(data: string, sa: Sockaddr_storage, length: SockLen) =
+    inc probes
+    if probes < 2: return
+    let (ip, port) = extractEndpoint(cast[ptr SockAddr](unsafeAddr sa), length)
+    let reply = bindingResponse(decodeStun(data).transaction, "2606:4700:4700::1111", 10302)
+    discard v6.trySendToAddr(reply, ip, port)
+  )
+  let a = newIceAgent(true, @["stun:127.0.0.1:" & $v4.localPort(),
+                             "stun:[::1]:" & $v6.localPort()], "127.0.0.1", true)
+  defer: a.close()
+  # Emulate both default routes using only loopback.
+  a.openLocal("::1")
+  let gathering = a.gather()
+  let primary = a.findPath(a.sockets[1], "127.0.0.1", v4.localPort())
+  eventually(primary.attempts > 0)
+  let before = nowMs()
+  a.acceptResponse(primary, bindingResponse(primary.transaction, "8.8.4.4", 10301))
+  doAssert a.deadline >= before + InitialRetryMs + GatherTailMs
+  let rows = runCps(gathering)
+  doAssert rows.len == 2 and probes == 2
+  doAssert rows[0].endsWith("8.8.4.4 10301 typ srflx raddr 0.0.0.0 rport 0")
+  doAssert rows[1].endsWith("2606:4700:4700::1111 10302 typ srflx raddr :: rport 0")
+  echo "PASS: a public mapping leaves time for a slower family's lost first response"
+
+proc nominationFallback() =
+  # A high-priority path answered its first check but then disappeared.
+  # Simulate the retransmission deadlines without a multi-second sleep.
+  const key = "123456789012345678901234"
+  let v4 = newUdpSocket()
+  let v6 = newUdpSocket(AF_INET6)
+  let a = newIceAgent(true, @[], "127.0.0.1")
+  defer:
+    a.close()
+    v4.close()
+    v6.close()
+  v4.bindAddr("127.0.0.1", 0)
+  v6.bindAddr("::1", 0)
+  a.openLocal("::1")
+  discard runCps(a.gather())
+  let pending = a.connect("abcd", key, @[
+    "candidate:1 1 UDP 2130706175 127.0.0.1 " & $v4.localPort() & " typ host",
+    "candidate:2 1 UDP 2130706431 ::1 " & $v6.localPort() & " typ host"])
+  let deadline = a.deadline
+  let primary = a.paths[0]
+  let backup = a.paths[1]
+  doAssert primary.remote.ip == "::1"
+  eventually(primary.attempts > 0)
+  a.acceptResponse(primary, bindingResponse(primary.transaction, "::1", primary.local.port, key))
+  eventually(primary.nominating and primary.attempts > 0 and backup.attempts > 0)
+  let stale = bindingResponse(primary.transaction, "::1", primary.local.port, key)
+  a.acceptResponse(backup, bindingResponse(backup.transaction, "127.0.0.1", backup.local.port, key))
+  doAssert backup.valid and not backup.nominating
+  for attempt in 1 .. NominationAttempts:
+    doAssert primary.attempts == attempt and not backup.nominating
+    primary.due = 0
+    a.wake(nowMs())
+    eventually(backup.nominating or primary.attempts > attempt)
+  eventually(backup.attempts > 0)
+  doAssert a.paths == @[backup] and backup.nominating and a.deadline == deadline
+  doAssert decodeStun(backup.request, key).nominated
+  a.receive(primary.local, stale, "::1", v6.localPort())
+  doAssert not pending.finished
+  a.acceptResponse(backup, bindingResponse(backup.transaction, "127.0.0.1", backup.local.port, key))
+  doAssert pending.finished and not pending.hasError and a.remoteIp == "127.0.0.1"
+  echo "PASS: lost IPv6 nomination falls back to validated IPv4, ignoring the stale response"
+
+proc crossingChecks() =
+  let a = newIceAgent(true, @[], "127.0.0.1")
+  let b = newIceAgent(false, @[], "127.0.0.1")
+  defer:
+    a.close()
+    b.close()
+  let local = parseIceCandidate(runCps(a.gather())[0])
+  let peer = runCps(b.gather())
+  let pending = a.connect(b.ufrag, b.password, peer, PreferredIcePaceMs)
+  let path = a.paths[0]
+  eventually(path.attempts == 1)
+  let original = path.transaction
+  let crossing = bindingRequest(stunTransaction(), a.ufrag & ":" & b.ufrag, a.password,
+                                1234'u32, false, b.tiebreaker)
+  a.acceptCheck(path.local, path.remote.ip, path.remote.port, decodeStun(crossing, a.password))
+  eventually(path.attempts == 1 and path.transaction != original)
+  let triggered = path.transaction
+  doAssert triggered.len == 12 and path.cancelledTx == original
+  a.acceptResponse(path, bindingResponse(original, local.ip, local.port, "wrong"))
+  doAssert not path.valid
+  # The cancelled check may still validate this pair, never the nomination.
+  a.acceptResponse(path, bindingResponse(original, local.ip, local.port, b.password))
+  doAssert path.valid and path.nominating and not pending.finished
+  eventually(path.attempts == 1)
+  let nomination = path.transaction
+  for stale in [original, triggered]:
+    doAssert stale != nomination
+    a.acceptResponse(path, bindingResponse(stale, local.ip, local.port, b.password))
+    doAssert not pending.finished
+  a.acceptResponse(path, bindingResponse(nomination, local.ip, local.port, b.password))
+  doAssert pending.finished and not pending.hasError and a.phase == connected
+  echo "PASS: crossing requests use a fresh transaction and preserve authenticated replies"
+
+proc checkPacing() =
+  var gate: Atomic[int64]
+  let start = 1_000_010'i64
+  doAssert gate.claimTransaction(start) == 0
+  let next = start + GlobalIcePaceNs
+  doAssert gate.claimTransaction(next - 1) == 7 # round retry upward to milliseconds
+  doAssert gate.claimTransaction(next) == 0
+  echo "PASS: concurrent ICE agents share the 5 ms transaction floor"
+
+proc pair(ip: string, controllingA, controllingB: bool, hidden = false,
+          remotePace = DefaultIcePaceMs) =
   let a = newIceAgent(controllingA, @[], ip)
   let b = newIceAgent(controllingB, @[], ip)
   defer:
@@ -99,18 +276,21 @@ proc pair(ip: string, controllingA, controllingB: bool, hidden = false) =
   doAssert local.len == 1 and remote.len == 1
   doAssert a.ufrag != b.ufrag and a.password != b.password
   doAssert not a.sendPacket("\x16pending")
-  let left = a.connect(b.ufrag, b.password, remote)
+  let left = a.connect(b.ufrag, b.password, remote, remotePace)
   if hidden:
     # A browser can send UDP before its answer travels through the tracker.
     # An authenticated but early check waits for the matching credentials.
     eventually(b.early.len == 1)
     doAssert b.paths.len == 0 and not left.finished
-  let right = b.connect(a.ufrag, a.password, if hidden: @[] else: local)
+  let right = b.connect(a.ufrag, a.password, (if hidden: @[] else: local), remotePace)
+  doAssert a.paceMs == max(PreferredIcePaceMs, remotePace) and a.paceMs == b.paceMs
   if hidden: doAssert b.early.len == 0 and b.paths.len == 1
   runCps(left)
   runCps(right)
   doAssert a.controlling != b.controlling
   doAssert a.remoteIp == ip and b.remoteIp == ip
+  when defined(posix) and not defined(cpsIceUnconnected):
+    doAssert a.selected.pinned and b.selected.pinned
   doAssert a.remotePort == parseIceCandidate(remote[0]).port
   doAssert b.remotePort == parseIceCandidate(local[0]).port
   if hidden: doAssert b.selected.remote.kind == "prflx"
@@ -168,6 +348,12 @@ proc checkFilterAndClose() =
   doAssert runCps(hidden.gather()).len == 0
   let waiting = hidden.connect(a.ufrag, a.password, local)
   doAssert hidden.paths.len == 0
+  # Even an authenticated peer-reflexive check cannot promote a private
+  # endpoint that was removed from an otherwise usable description.
+  let packet = bindingRequest(stunTransaction(), hidden.ufrag & ":" & a.ufrag,
+    hidden.password, 1234'u32, true, a.tiebreaker, true)
+  hidden.receive(hidden.sockets[0], packet, "127.0.0.1", parseIceCandidate(local[0]).port)
+  doAssert hidden.paths.len == 0 and not waiting.finished
   waiting.cancel()
   eventually(hidden.sockets.len == 0)
   echo "PASS: filters cover signaled and learned addresses, and close aborts active setup"
@@ -175,9 +361,16 @@ proc checkFilterAndClose() =
 checkVectors()
 checkCandidates()
 gatherWithLoss()
+gatherResolved()
+gatherTail()
+gatherSlowerFamily()
+nominationFallback()
+checkPacing()
+crossingChecks()
 pair("127.0.0.1", true, false)
-pair("127.0.0.1", true, true)
-pair("127.0.0.1", false, false)
+pair("127.0.0.1", true, true, remotePace = 10)
+pair("127.0.0.1", false, false, remotePace = 75)
+pair("127.0.0.1", true, false, remotePace = 0)
 pair("127.0.0.1", true, false, hidden = true)
 pair("::1", true, false)
 checkFilterAndClose()

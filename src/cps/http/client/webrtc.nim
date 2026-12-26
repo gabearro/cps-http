@@ -60,6 +60,13 @@ proc negotiate(peer: WebRtcStream, signaling: AsyncStream, host: string, port: i
   await peer.waitOpen()
   return peer
 
+proc closeAfterFailure(signaling: AsyncStream, peer: WebRtcStream) =
+  # A custom signaling transport can raise while closing. Preserve the
+  # negotiation error and release the separate UDP session in that case too.
+  try: signaling.close()
+  except CatchableError: discard
+  peer.close()
+
 proc connectWebRtc*(signaling: AsyncStream, host: string, port: int,
                     path = "/webrtc", extraHeaders: seq[(string, string)] = @[],
                     iceServers: seq[string] = @[], bindIp = "", label = "data",
@@ -83,11 +90,9 @@ proc connectWebRtc*(signaling: AsyncStream, host: string, port: int,
     let opening = withTimeout(pending, timeoutMs)
     opening.addCallback(proc() =
       if opening.hasError:
-        signaling.close()
-        peer.close()
+        closeAfterFailure(signaling, peer)
         if not pending.finished: pending.cancel())
     result = opening
   except CatchableError as err:
-    peer.close()
-    signaling.close()
+    closeAfterFailure(signaling, peer)
     result = failedFuture[WebRtcStream](err)

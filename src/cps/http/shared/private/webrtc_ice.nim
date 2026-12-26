@@ -1,9 +1,10 @@
 ## UDP ICE for a single bundled WebRTC data component (RFC 8445). Keep
 ## candidate discovery, authenticated checks and DTLS on the very same
 ## socket so a NAT never sees a different mapping at the handoff.
-import std/[algorithm, base64, monotimes, nativesockets, net, strutils, sysrand, uri]
+import std/[algorithm, atomics, base64, monotimes, nativesockets, net, strutils, sysrand, uri]
 when defined(posix):
-  from std/posix import SO_RCVBUF
+  from std/posix import SO_RCVBUF, connect, send, EINTR
+  from std/os import osLastError
 import cps/[runtime, eventloop]
 import cps/io/[udp, dns, nat]
 import ./webrtc_stun
@@ -12,8 +13,16 @@ const
   MaxServers = 8
   MaxPairs = 32
   GatherMs = 2500
+  InitialRetryMs = 500
+  StunAlternateMs = InitialRetryMs div 2
+  NominationAttempts = 3
+  GatherTailMs = 150
   CheckMs = 12000
-  PaceMs = 50
+  # RFC 8445 §14.2. Propose a lower Ta for an interactive data
+  # channel. Without a peer proposal the standard default still applies.
+  DefaultIcePaceMs* = 50'i64
+  PreferredIcePaceMs* = 10'i64
+  GlobalIcePaceNs = 5_000_000'i64
   ConsentExpiryMs = 30000
 
 type
@@ -27,11 +36,14 @@ type
     ip: string
     port: int
     preference: uint32
+    mappedPublic: bool
 
   IcePath = ref object
     local: IceSocket
+    alternateFor: IcePath
     remote: IceCandidate
-    transaction, request: string
+    pinned: bool
+    transaction, request, cancelledTx: string
     due: int64
     attempts: int
     valid, nominating, peerNominated: bool
@@ -68,11 +80,22 @@ type
     gatherFuture: CpsFuture[seq[string]]
     connectFuture: CpsVoidFuture
     timer: TimerHandle
-    deadline, nextCheck: int64
+    deadline, nextCheck, paceMs: int64
     consent: seq[string]
 
 proc nowMs(): int64 {.inline.} =
   getMonoTime().ticks div 1_000_000
+
+# The aggregate pacing floor applies across all concurrent agents, even
+# when owned by different reactors. A cancelled wait owns no future slot.
+var iceTransactionNs: Atomic[int64]
+
+proc claimTransaction(slot: var Atomic[int64], nowNs: int64): int64 =
+  # Return zero on admission or the earliest retry (absolute milliseconds).
+  var free = slot.load(moRelaxed)
+  if free <= nowNs and slot.compareExchange(free, nowNs + GlobalIcePaceNs, moRelaxed, moRelaxed):
+    return 0
+  (free + 999_999) div 1_000_000
 
 proc newTiebreaker(): uint64 =
   for b in urandom(8): result = (result shl 8) or b.uint64
@@ -173,12 +196,20 @@ proc cancelQueries(a: IceAgent) =
   for query in queries:
     if not query.finished: query.cancel()
 
+proc retireIceSocket(a: IceAgent, sock: UdpSocket) =
+  # A failed ICE check can leave the last kernel close waiting on macOS.
+  # Each ICE socket has its own ephemeral port and never needs rebinding.
+  when compiles(sock.closeOn(getEventLoop(), deferRelease = true)):
+    sock.closeOn(getEventLoop(), deferRelease = a.publicOnly)
+  else:
+    sock.close()
+
 proc stop(a: IceAgent, reason: string) =
   if a == nil or a.phase == closed: return
   a.phase = closed
   a.timer.cancel()
   a.cancelQueries()
-  for local in a.sockets: local.udp.close()
+  for local in a.sockets: a.retireIceSocket(local.udp)
   a.sockets.setLen(0)
   a.paths.setLen(0)
   a.early.setLen(0)
@@ -203,7 +234,28 @@ proc allowed(a: IceAgent, ip: string, port: int): bool =
 proc sameFamily(local: IceSocket, ip: string): bool =
   (local.udp.domain == AF_INET6) == (':' in ip)
 
+proc pinRemote(path: IcePath) =
+  # Only after authenticated nomination. Keep the same UDP socket, local
+  # port and NAT mapping. Its only remaining destination is this peer.
+  when defined(posix) and not defined(cpsIceUnconnected):
+    let sock = path.local.udp
+    if sock.closed: return
+    var sa: Sockaddr_storage
+    try:
+      let n = sock.fillSockaddrForSocket(path.remote.ip, path.remote.port, sa)
+      path.pinned = posix.connect(sock.fd, cast[ptr SockAddr](addr sa), n) == 0
+    except CatchableError:
+      discard # Addressed writes still work if the OS declined to pin it.
+
 proc write(path: IcePath, data: string): bool =
+  when defined(posix):
+    if path.pinned:
+      let sock = path.local.udp
+      if sock.closed or data.len == 0 or data.len > high(cint).int: return false
+      while true:
+        let n = posix.send(sock.fd, unsafeAddr data[0], data.len, 0)
+        if n >= 0: return n == data.len
+        if osLastError().int != EINTR: return false
   try:
     result = path.local.udp.trySendToAddr(data, path.remote.ip, path.remote.port)
   except CatchableError:
@@ -270,6 +322,23 @@ proc doneGathering(a: IceAgent) =
   let done = move(a.gatherFuture)
   done.complete(a.candidates)
 
+proc trimGather(a: IceAgent, local: IceSocket) =
+  # A non-trickle offer waits for its last probe. After a public mapping
+  # arrives, retain a short tail for redundant servers. A family without
+  # any public candidate gets an extra retransmission interval. Until a
+  # public STUN success, keep the full budget even if LAN hosts exist.
+  local.mappedPublic = true
+  var grace = GatherTailMs
+  for sock in a.sockets:
+    if not sock.mappedPublic and not publicIceAddress(sock.ip):
+      grace += InitialRetryMs
+      break
+  let cutoff = nowMs() + grace
+  if cutoff < a.deadline:
+    a.deadline = cutoff
+    # Recompute the earliest wakeup, preserving outstanding retries.
+    a.wake(nowMs())
+
 proc nextConsent(): int64 =
   # RFC 7675 uses a fresh, unrepeated check every 4–6 seconds.
   4000 + int64(newTiebreaker() mod 2001)
@@ -281,8 +350,9 @@ proc selectPath(a: IceAgent, path: IcePath) =
   a.remotePort = path.remote.port
   a.paths = @[path]
   for local in a.sockets:
-    if local != path.local: local.udp.close()
+    if local != path.local: a.retireIceSocket(local.udp)
   a.sockets = @[path.local]
+  path.pinRemote()
   let now = nowMs()
   a.deadline = now + ConsentExpiryMs
   a.nextCheck = now + nextConsent()
@@ -296,8 +366,35 @@ proc checkPath(a: IceAgent, path: IcePath, now: int64) =
     path.request = bindingRequest(path.transaction, a.remoteUfrag & ":" & a.ufrag,
       a.remotePassword, path.local.priority(110), a.controlling, a.tiebreaker, path.nominating)
   discard path.write(path.request)
-  path.due = now + (500 shl min(2, path.attempts))
+  path.due = now + (InitialRetryMs shl min(2, path.attempts))
   inc path.attempts
+
+proc tryCheck(a: IceAgent, path: IcePath, now: int64) =
+  if now < max(path.due, a.nextCheck): return
+  let retry = iceTransactionNs.claimTransaction(getMonoTime().ticks)
+  if retry != 0:
+    a.nextCheck = retry
+    return
+  a.checkPath(path, now)
+  a.nextCheck = now + (if a.phase == gathering: PreferredIcePaceMs else: a.paceMs)
+
+proc retryPath(a: IceAgent, pending: IcePath, now: int64): IcePath =
+  # A route can vanish after its initial success. Allow the nomination
+  # 500 + 1000 + 2000 ms, then use an already authenticated alternative.
+  # Keep retransmitting if no other route has worked. Retire the expired
+  # transaction before nominating another pair, within the same deadline.
+  if a.controlling and pending.nominating and pending.attempts >= NominationAttempts and
+      now >= pending.due:
+    for candidate in a.paths:
+      if candidate.valid and not candidate.nominating:
+        result = candidate
+        break
+    if result != nil:
+      a.paths.delete(a.paths.find(pending))
+      result.nominating = true
+      result.due = -2
+      return
+  result = pending
 
 proc tick(a: IceAgent) =
   let now = nowMs()
@@ -308,8 +405,8 @@ proc tick(a: IceAgent) =
       a.doneGathering()
       return
     for path in a.paths:
-      if now >= path.due: a.checkPath(path, now)
-      due = min(due, path.due)
+      a.tryCheck(path, now)
+      due = min(due, max(a.nextCheck, path.due))
   of checking:
     if now >= a.deadline:
       a.stop("No ICE candidate pair connected")
@@ -319,9 +416,7 @@ proc tick(a: IceAgent) =
       if path.valid and not path.nominating: continue
       if next == nil or path.due < next.due: next = path
     if next != nil:
-      if now >= max(next.due, a.nextCheck):
-        a.checkPath(next, now)
-        a.nextCheck = now + PaceMs
+      a.tryCheck(a.retryPath(next, now), now)
       for path in a.paths:
         if not path.valid or path.nominating:
           due = min(due, max(a.nextCheck, path.due))
@@ -341,6 +436,7 @@ proc tick(a: IceAgent) =
 
 proc resetCheck(path: IcePath) =
   path.transaction = ""
+  path.cancelledTx = ""
   path.request = ""
   path.attempts = 0
   path.due = 0
@@ -382,18 +478,25 @@ proc acceptCheck(a: IceAgent, local: IceSocket, ip: string, port: int, msg: Stun
   discard path.write(bindingResponse(msg.transaction, ip, port, a.password))
   if a.phase == checking:
     if path.valid and path.peerNominated: a.selectPath(path)
-    elif not path.valid and path.attempts < 2 and path.due >= 0:
-      # Triggered checks precede ordinary checks without bypassing pacing.
+    elif not path.valid and path.attempts < 2 and path.due >= 0 and path.cancelledTx.len == 0:
+      # RFC 8445 §7.3.1.4. Replace an in-flight check only once, keeping
+      # the original response eligible until validation or a role change.
+      if path.attempts != 0:
+        path.cancelledTx = move(path.transaction)
+        path.request = ""
+        path.attempts = 0
       path.due = -1
       a.wake(max(a.nextCheck, nowMs()))
 
 proc acceptResponse(a: IceAgent, path: IcePath, data: string) =
   let tx = data[8..19]
+  let cancelled = a.phase == checking and tx == path.cancelledTx
   let consent = if a.phase == connected: a.consent.find(tx) else: -1
   if a.phase == connected:
     if consent < 0: return
-  elif tx != path.transaction or path.attempts == 0: return
+  elif not cancelled and (tx != path.transaction or path.attempts == 0): return
   let msg = decodeStun(data, if a.phase == gathering: "" else: a.remotePassword)
+  if cancelled and msg.kind != StunSuccess: return
   if msg.kind == StunError:
     if a.phase == checking and msg.errorCode == 487: a.changeRole()
     elif a.phase == connected and msg.errorCode == 403: a.stop("Peer revoked ICE consent")
@@ -410,7 +513,15 @@ proc acceptResponse(a: IceAgent, path: IcePath, data: string) =
   of gathering:
     a.candidate(path.local, msg.mappedIp, msg.mappedPort, true)
     a.paths.delete(a.paths.find(path))
+    if publicIceAddress(msg.mappedIp):
+      # Only one public mapping is needed from this hostname and family.
+      # Leave independent STUN servers and the other family undisturbed.
+      for i, other in a.paths:
+        if other.alternateFor == path or path.alternateFor == other:
+          a.paths.delete(i)
+          break
     if a.unresolved == 0 and a.paths.len == 0: a.doneGathering()
+    elif publicIceAddress(msg.mappedIp): a.trimGather(path.local)
   of checking:
     path.valid = true
     path.resetCheck()
@@ -494,12 +605,29 @@ proc openLocal(a: IceAgent, ip: string) =
     sock.close()
     raise
 
-proc probe(a: IceAgent, local: IceSocket, address: string, port: int) =
+proc probe(a: IceAgent, local: IceSocket, address: string, port: int,
+           alternateFor: IcePath = nil): IcePath {.discardable.} =
+  if a.paths.len >= MaxPairs: return
   let ip = numericAddress(address)
   if ip.len == 0 or not local.sameFamily(ip) or a.findPath(local, ip, port) != nil: return
   let tx = stunTransaction()
-  a.paths.add IcePath(local: local, remote: IceCandidate(ip: ip, port: port),
-                      transaction: tx, request: bindingRequest(tx))
+  result = IcePath(local: local, remote: IceCandidate(ip: ip, port: port),
+                   transaction: tx, request: bindingRequest(tx), alternateFor: alternateFor)
+  if alternateFor != nil: result.due = nowMs() + StunAlternateMs
+  a.paths.add result
+
+proc probeResolved(a: IceAgent, local: IceSocket, answers: openArray[string], port: int) =
+  # One delayed alternate per hostname and family. Do not spend the whole
+  # gather budget retrying just the first address of a multi-address server.
+  var primary: IcePath
+  for ip in answers:
+    # A configured STUN server may itself be local. Do not expand a
+    # public-only session to any additional private DNS destination.
+    if primary != nil and a.publicOnly and not publicIceAddress(ip): continue
+    let path = a.probe(local, ip, port, primary)
+    if path == nil: continue
+    if primary != nil: break
+    primary = path
 
 proc resolveServer(a: IceAgent, local: IceSocket, host: string, port: int) =
   if net.isIpAddress(host):
@@ -512,11 +640,7 @@ proc resolveServer(a: IceAgent, local: IceSocket, host: string, port: int) =
     if a.phase != gathering: return
     dec a.unresolved
     if not query.hasError:
-      let answers = query.read()
-      for ip in answers:
-        if local.sameFamily(ip) and numericAddress(ip).len > 0:
-          a.probe(local, ip, port)
-          break
+      a.probeResolved(local, query.read(), port)
     if not a.starting: a.wake(nowMs())
   )
 
@@ -560,7 +684,7 @@ proc gather*(a: IceAgent): CpsFuture[seq[string]] =
     a.stop(err.msg)
 
 proc connect*(a: IceAgent, remoteUfrag, remotePassword: string,
-              remoteCandidates: seq[string]): CpsVoidFuture =
+              remoteCandidates: seq[string], remotePaceMs = DefaultIcePaceMs): CpsVoidFuture =
   ## Check signaled pairs and allow authenticated peer-reflexive discovery
   ## even if the remote browser hid every host candidate behind mDNS.
   if a.phase != ready: return failedVoidFuture(newException(IOError, "ICE agent is not ready"))
@@ -576,6 +700,9 @@ proc connect*(a: IceAgent, remoteUfrag, remotePassword: string,
     if future.isCancelled: a.close()
   )
   a.phase = checking
+  # A proposal longer than the setup deadline cannot permit a second
+  # transaction. Capping it there keeps all timer arithmetic bounded.
+  a.paceMs = clamp(remotePaceMs, PreferredIcePaceMs, int64(CheckMs))
   a.remoteUfrag = remoteUfrag
   a.remotePassword = remotePassword
   a.deadline = nowMs() + CheckMs

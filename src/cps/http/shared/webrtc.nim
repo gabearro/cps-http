@@ -10,7 +10,7 @@
 ## advertised maximum. Reads are a byte stream, independent of message
 ## boundaries. Always close the stream, including during negotiation.
 
-import std/[deques, monotimes]
+import std/[atomics, deques, monotimes]
 import cps/[runtime, eventloop]
 import cps/io/streams
 import ./private/[webrtc_ice, webrtc_dtls, webrtc_sctp, webrtc_dcep, webrtc_sdp]
@@ -19,7 +19,7 @@ export WebRtcError, WebRtcCandidateFilter, MaxWebRtcSdpBytes, validateWebRtcSdp
 
 const
   WriteChunk = 16_384 # Avoid monopolizing the SCTP association (RFC 8831).
-  MaxSendBuffer = 256 * 1024
+  SendBufferFloor = 256 * 1024
   MaxReadBuffer = 256 * 1024
   MaxReadMessages = 512
   DtlsTickMs = 50
@@ -29,6 +29,9 @@ type
   WebRtcPhase = enum
     gathering, signaling, checking, handshaking, associating, negotiating,
     streaming, draining, ended
+
+  DescriptionState = enum
+    awaitingSdp, validatingSdp, acceptedSdp, closedSdp
 
   WebRtcStream* = ref object of AsyncStream
     ## A bidirectional WebRTC data channel. Read endpoint fields after waitOpen.
@@ -40,6 +43,7 @@ type
     loop: EventLoop
     phase: WebRtcPhase
     initiator, publicOnly, dtlsClient, remoteSet: bool
+    descriptionState: Atomic[DescriptionState]
     candidateFilter: WebRtcCandidateFilter
     ice: IceAgent
     dtls: WebRtcDtls
@@ -53,7 +57,7 @@ type
     openWaiter, writeWaiter: CpsVoidFuture
     incoming: Deque[string]
     available, consumed, readSize: int
-    paused: bool
+    paused, acceptedPayload: bool
     writeData: string
     writePos: int
 
@@ -102,7 +106,7 @@ proc deliverRead(s: WebRtcStream) =
     pending.complete(data)
     if data.len != 0 and (not pending.finished or pending.isCancelled):
       if s.consumed > 0:
-        s.incoming[0] = s.incoming[0][s.consumed..^1]
+        s.incoming[0] = s.incoming[0].substr(s.consumed)
         s.consumed = 0
       s.available += data.len
       s.incoming.addFirst(data)
@@ -117,11 +121,16 @@ proc endSession(s: WebRtcStream, failure = "") =
   if s.phase == ended: return
   let wasOpen = s.phase in {streaming, draining}
   s.phase = ended
+  # A worker validating SDP may still be using the filter. In that case the
+  # validator arranges its release after the last callback returns.
+  if s.descriptionState.exchange(closedSdp) != validatingSdp:
+    s.candidateFilter = nil
   s.failure = failure
   if not wasOpen and failure.len == 0: s.failure = "WebRTC negotiation ended"
   s.deadline.cancel()
   s.timer.cancel()
   if s.ice != nil:
+    s.ice.allowRemote = nil
     s.ice.onClose = nil
     s.ice.onPacket = nil
   if s.dtls != nil:
@@ -140,7 +149,6 @@ proc endSession(s: WebRtcStream, failure = "") =
   s.ice = nil
   s.dtls = nil
   s.sctp = nil
-  s.candidateFilter = nil
   reset(s.remote)
   reset(s.localSdp)
   reset(s.candidates)
@@ -158,14 +166,18 @@ proc endSession(s: WebRtcStream, failure = "") =
 proc watchSetup[F: CpsFuture[string] | CpsVoidFuture](s: WebRtcStream, f: F) =
   # A caller's shorter timeout cancels the setup future. Do not retain the
   # ICE sockets and certificate for the rest of the session deadline.
+  # A user callback may run first and reenter us. Cancellation belongs to
+  # this negotiation even after a waiter has been detached for completion.
   f.addCallback(proc() =
     if f.isCancelled:
-      s.onReactor(proc() =
-        let current = when F is CpsVoidFuture: s.openWaiter == f
-                      else: s.localWaiter == f
-        if current: s.endSession("WebRTC negotiation cancelled")
-      )
+      s.onReactor(proc() = s.endSession("WebRTC negotiation cancelled"))
   )
+
+proc setupCancelled(s: WebRtcStream): bool =
+  if (s.localWaiter != nil and s.localWaiter.isCancelled) or
+      (s.openWaiter != nil and s.openWaiter.isCancelled):
+    s.endSession("WebRTC negotiation cancelled")
+    return true
 
 proc watchPartialWrite(s: WebRtcStream, f: CpsVoidFuture) =
   let cancelled = proc() =
@@ -258,12 +270,20 @@ proc queueWrite(s: WebRtcStream) =
       raise newException(WebRtcError, "WebRTC write cancelled after partial delivery")
     return
   let chunk = min(WriteChunk, s.remote.maxMessage)
+  let budget = max(SendBufferFloor, s.sctp.sendQueueTarget)
   # Also bound the number of messages per turn when a peer negotiates a
   # very small receive limit. Its ACKs will make room to queue the rest.
   for i in 0..<32:
-    if s.writePos >= s.writeData.len or s.sctp.bufferedAmount >= MaxSendBuffer: break
+    if s.writePos >= s.writeData.len or s.sctp.bufferedAmount >= budget: break
     let last = min(s.writeData.len, s.writePos + chunk)
-    if not s.sctp.send(s.streamId, BinaryPpid, s.writeData[s.writePos ..< last]):
+    # Most protocol writes fit a single data-channel message. Pass those
+    # directly, and use a bulk copy when a larger write needs framing.
+    let queued =
+      if s.writePos == 0 and last == s.writeData.len:
+        s.sctp.send(s.streamId, BinaryPpid, s.writeData)
+      else:
+        s.sctp.send(s.streamId, BinaryPpid, s.writeData.substr(s.writePos, last - 1))
+    if not queued:
       if s.sctp.bufferedAmount > 0: break # SCTP fragment count reached first.
       raise newException(WebRtcError, "Failed to queue WebRTC data")
     s.writePos = last
@@ -316,8 +336,12 @@ proc pump(s: WebRtcStream, data: string, timerExpired: bool) =
     if s.openWaiter != nil:
       let pending = move(s.openWaiter)
       pending.complete()
+      if not pending.finished or pending.isCancelled:
+        s.endSession("WebRTC negotiation cancelled")
+        return
     if s.writeWaiter != nil and s.writePos == s.writeData.len:
       let pending = move(s.writeWaiter)
+      s.acceptedPayload = true
       reset(s.writeData)
       s.writePos = 0
       when declared(tryClaimHandoff):
@@ -337,8 +361,8 @@ proc drive(s: WebRtcStream, data = "", timerExpired = false) =
   except CatchableError:
     s.endSession("WebRTC transport failed")
 
-# These two callbacks retain the stream while ICE is live. endSession detaches
-# both before releasing the protocol layers, even on failure during setup.
+# These callbacks retain the stream while ICE is live. endSession detaches
+# them before releasing the protocol layers, even on failure during setup.
 proc packetHandler(s: WebRtcStream): proc(data: string) {.closure.} =
   result = proc(packet: string) =
     if s.phase == checking:
@@ -352,6 +376,19 @@ proc iceClosed(s: WebRtcStream): proc() {.closure.} =
     # Consent can expire inside sendPacket. Finish that call before teardown.
     s.loop.scheduleCallback(proc() = s.endSession("WebRTC ICE connection closed"))
 
+proc allowedPair(s: WebRtcStream, ip: string, port: int): bool =
+  let filter = s.candidateFilter
+  if s.phase == ended or filter == nil: return false
+  try:
+    result = filter(ip, port) and s.phase != ended
+  except CatchableError:
+    # A transport callback must not strand ICE on a policy exception. Defer
+    # teardown until the currently executing ICE operation has returned.
+    s.loop.scheduleCallback(proc() = s.endSession("WebRTC ICE candidate filter failed"))
+
+proc pairFilter(s: WebRtcStream): WebRtcCandidateFilter =
+  result = proc(ip: string, port: int): bool = s.allowedPair(ip, port)
+
 proc didConnect(s: WebRtcStream, f: CpsVoidFuture) =
   if s.phase != checking: return
   if f.hasError:
@@ -360,7 +397,7 @@ proc didConnect(s: WebRtcStream, f: CpsVoidFuture) =
   let ip = s.ice.remoteIp
   let port = s.ice.remotePort
   if ip.len == 0 or port notin 1..65535 or (s.publicOnly and not publicIceAddress(ip)) or
-      (s.candidateFilter != nil and not s.candidateFilter(ip, port)):
+      (s.candidateFilter != nil and not s.allowedPair(ip, port)):
     s.endSession("Disallowed WebRTC ICE pair")
     return
   s.remoteIp = ip
@@ -376,6 +413,7 @@ proc didConnect(s: WebRtcStream, f: CpsVoidFuture) =
 
 proc signalReady(s: WebRtcStream) =
   if s.phase != signaling or not (s.initiator or s.remoteSet): return
+  if s.setupCancelled(): return
   try:
     if s.localSdp.len == 0:
       let description = WebRtcDescription(
@@ -387,11 +425,14 @@ proc signalReady(s: WebRtcStream) =
       s.localSdp = localWebRtcSdp(description, s.publicOnly)
     if s.remoteSet:
       s.phase = checking
-      let f = s.ice.connect(s.remote.ufrag, s.remote.password, s.remote.candidates)
+      let f = s.ice.connect(s.remote.ufrag, s.remote.password, s.remote.candidates,
+                            s.remote.icePaceMs)
       f.addCallback(proc() = s.onReactor(proc() = s.didConnect(f)))
     if s.localWaiter != nil:
       let pending = move(s.localWaiter)
       pending.complete(s.localSdp)
+      if not pending.finished or pending.isCancelled:
+        s.endSession("WebRTC negotiation cancelled")
   except CatchableError:
     s.endSession("WebRTC signaling failed")
 
@@ -415,7 +456,7 @@ proc beginSession(s: WebRtcStream, iceServers: seq[string], bindIp: string,
       s.endSession("WebRTC connection timed out")
     )
     s.ice = newIceAgent(s.initiator, iceServers, bindIp, s.publicOnly)
-    s.ice.allowRemote = s.candidateFilter
+    if s.candidateFilter != nil: s.ice.allowRemote = s.pairFilter()
     s.ice.onPacket = s.packetHandler()
     s.ice.onClose = s.iceClosed()
     s.dtls = newWebRtcDtls()
@@ -474,7 +515,9 @@ proc rtcClose(base: AsyncStream) =
     if s.phase == ended:
       s.incoming.clear()
       s.available = 0
-    elif s.phase == streaming and s.writeWaiter == nil and s.sctp.bufferedAmount > 0:
+    elif s.phase == streaming and s.writeWaiter == nil and
+        s.acceptedPayload and s.sctp.bufferedAmount > 0:
+      # A DCEP ACK by itself should never keep the socket alive on close.
       # Release the caller immediately. Let SCTP finish only the bytes the
       # adapter has already accepted, with a hard upper bound on teardown.
       s.phase = draining
@@ -521,17 +564,30 @@ proc newWebRtcStream*(initiator: bool, iceServers: seq[string] = @[],
 proc setRemoteDescription*(s: WebRtcStream, sdp: string) =
   ## Set the remote offer or answer once. Validate its data channel,
   ## fingerprint, ICE credentials and destinations before starting checks.
-  if s == nil or s.closed:
+  if s == nil or s.closed or (not s.loop.shouldProxyToReactor() and s.setupCancelled()):
     raise newException(WebRtcError, "WebRTC stream closed")
-  var remote = parseWebRtcSdp(sdp, s.publicOnly, s.candidateFilter)
-  if s.initiator and (remote.setup == "actpass" or remote.mid != "0" or remote.legacy):
-    raise newException(WebRtcError, "Invalid WebRTC answer")
-  if not s.loop.shouldProxyToReactor() and (s.remoteSet or s.phase == ended):
+  # Admit a single description before crossing runtimes. Reject duplicate
+  # calls synchronously, including while another caller is validating SDP.
+  var expected = awaitingSdp
+  if not s.descriptionState.compareExchange(expected, validatingSdp):
     raise newException(WebRtcError, "WebRTC stream cannot accept a description")
+  var remote: WebRtcDescription
+  var valid = false
+  var admitted = false
+  try:
+    remote = parseWebRtcSdp(sdp, s.publicOnly, s.candidateFilter)
+    if s.initiator and (remote.setup == "actpass" or remote.mid != "0" or remote.legacy):
+      raise newException(WebRtcError, "Invalid WebRTC answer")
+    valid = true
+  finally:
+    expected = validatingSdp
+    let next = if valid: acceptedSdp else: awaitingSdp
+    admitted = s.descriptionState.compareExchange(expected, next)
+    if not admitted: s.onReactor(proc() = s.candidateFilter = nil)
+  if not admitted:
+    raise newException(WebRtcError, "WebRTC stream closed")
   s.onReactor(proc() =
-    if s.remoteSet or s.phase == ended:
-      s.endSession("Unexpected second WebRTC description")
-      return
+    if s.phase == ended: return
     s.remote = move(remote)
     s.remoteSet = true
     s.dtlsClient = s.remote.setup != "active"
@@ -550,7 +606,7 @@ proc localDescription*(s: WebRtcStream): CpsFuture[string] =
       let reason = if s.failure.len != 0: s.failure else: "WebRTC stream closed"
       f.fail(newException(WebRtcError, reason))
     elif s.localSdp.len > 0: f.complete(s.localSdp)
-    elif s.localWaiter != nil and not s.localWaiter.finished:
+    elif s.localWaiter != nil:
       f.fail(newException(WebRtcError, "WebRTC description already pending"))
     else:
       s.localWaiter = f
@@ -570,7 +626,7 @@ proc waitOpen*(s: WebRtcStream): CpsVoidFuture =
     elif s.phase in {ended, draining}:
       let reason = if s.failure.len != 0: s.failure else: "WebRTC stream closed"
       f.fail(newException(WebRtcError, reason))
-    elif s.openWaiter != nil and not s.openWaiter.finished:
+    elif s.openWaiter != nil:
       f.fail(newException(WebRtcError, "WebRTC connection wait already pending"))
     else:
       s.openWaiter = f

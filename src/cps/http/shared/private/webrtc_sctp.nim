@@ -10,7 +10,9 @@
 import std/[algorithm, deques, sysrand, tables]
 
 const
-  SctpMtu* = 1120           # Reserve DTLS framing in a 1200-byte path budget.
+  # Fit each 16 KiB data-channel message into 15 fragments while
+  # reserving 76 bytes for DTLS in the 1200-byte datagram budget.
+  SctpMtu* = 1124
   Common = 12
   DataHeader = 16
   MaxPayload = SctpMtu - Common - DataHeader
@@ -48,6 +50,10 @@ const
   BeginFragment = 2
   EndFragment = 1
   Unordered = 4
+  ImmediateAck = 8
+  SackDelayMs = 4'i64
+  WarmupPackets = 64
+  BurstIdleMs = 20'i64
 
 type
   SctpMessage* = object
@@ -98,6 +104,7 @@ type
     handshake: string
     controlTime, controlRto: int64
     controlCount: int
+    sentShutdownComplete: bool
     maxMessageSize: int
     rxNext: uint32
     rxSequences: Table[uint16, uint16]
@@ -107,6 +114,8 @@ type
     duplicates: seq[uint32]
     rxBytes, advertised: int
     sackPending: bool
+    sackDue, lastData: int64
+    burstPackets: int
     txNext, txAck: uint32
     txSequences: Table[uint16, uint16]
     outgoing: Deque[Outgoing] # Sent prefix retained until cumulative acknowledgement.
@@ -142,23 +151,75 @@ func distance(tsn, base: uint32): int {.inline.} =
   ## The bounded transmit and receive queues are much smaller than 2^31.
   int(cast[int32](tsn - base))
 
-const Crc32cTable = block:
-  var table: array[256, uint32]
+const Crc32cTables = block:
+  # Slicing by eight. Each further table advances a byte's contribution
+  # by another eight bits of the reflected Castagnoli polynomial.
+  var table: array[8, array[256, uint32]]
   for i in 0..255:
     var v = uint32(i)
     for bit in 0..7:
       v = (v shr 1) xor (if (v and 1) != 0: 0x82f63b78'u32 else: 0'u32)
-    table[i] = v
+    table[0][i] = v
+  for n in 1..7:
+    for i in 0..255:
+      let v = table[n-1][i]
+      table[n][i] = (v shr 8) xor table[0][v and 255]
   table
 
-func crc32c(s: string): uint32 =
-  # RFC 9260 Appendix A. The reflected checksum is the only little-endian
-  # field. Treat its four bytes as zero without copying the input record.
+func crc32cPortable(s: string): uint32 =
+  # RFC 9260 Appendix A. Treat bytes 8..11 as zero without modifying
+  # the input. The first four octets of each group are little-endian.
   var crc = high(uint32)
-  for i, b in s:
-    let octet = if i in 8..11: 0 else: ord(b)
-    crc = (crc shr 8) xor Crc32cTable[(int(crc and 255) xor octet)]
+  var i = 0
+  while i <= s.len - 8:
+    if i != 8:
+      when cpuEndian == littleEndian:
+        var word: uint32
+        copyMem(addr word, unsafeAddr s[i], sizeof(word))
+        crc = crc xor word
+      else:
+        crc = crc xor uint32(s[i]) xor (uint32(s[i+1]) shl 8) xor
+              (uint32(s[i+2]) shl 16) xor (uint32(s[i+3]) shl 24)
+    crc = Crc32cTables[7][crc and 255] xor Crc32cTables[6][(crc shr 8) and 255] xor
+          Crc32cTables[5][(crc shr 16) and 255] xor Crc32cTables[4][crc shr 24] xor
+          Crc32cTables[3][ord(s[i+4])] xor Crc32cTables[2][ord(s[i+5])] xor
+          Crc32cTables[1][ord(s[i+6])] xor Crc32cTables[0][ord(s[i+7])]
+    i += 8
+  while i < s.len:
+    let octet = if i in 8..11: 0 else: ord(s[i])
+    crc = (crc shr 8) xor Crc32cTables[0][int(crc and 255) xor octet]
+    inc i
   not crc
+
+when defined(macosx) and defined(arm64) and defined(clang) and
+    cpuEndian == littleEndian and not defined(cpsSctpPortableCrc):
+  # Apple silicon's default macOS target includes the CRC extension.
+  # These compiler builtins lower to CRC32CX/W/B with no runtime library.
+  func crcByte(c: uint32, x: uint8): uint32 {.importc: "__builtin_arm_crc32cb", nodecl.}
+  func crcWord(c, x: uint32): uint32 {.importc: "__builtin_arm_crc32cw", nodecl.}
+  func crcLong(c: uint32, x: uint64): uint32 {.importc: "__builtin_arm_crc32cd", nodecl.}
+
+  func crc32c(s: string): uint32 =
+    if s.len < Common: return crc32cPortable(s)
+    var word: uint64
+    copyMem(addr word, unsafeAddr s[0], sizeof(word))
+    var crc = crcWord(crcLong(high(uint32), word), 0)
+    var i = Common
+    while i <= s.len - 8:
+      copyMem(addr word, unsafeAddr s[i], sizeof(word))
+      crc = crcLong(crc, word)
+      i += 8
+    if i <= s.len - 4:
+      var half: uint32
+      copyMem(addr half, unsafeAddr s[i], sizeof(half))
+      crc = crcWord(crc, half)
+      i += 4
+    while i < s.len:
+      crc = crcByte(crc, uint8(s[i]))
+      inc i
+    not crc
+else:
+  func crc32c(s: string): uint32 {.inline.} = crc32cPortable(s)
 
 func checksumValid(s: string): bool =
   let value = crc32c(s)
@@ -227,6 +288,11 @@ proc bufferedAmount*(a: SctpAssociation): int {.inline.} =
   ## Payload bytes awaiting transmission or cumulative acknowledgement.
   a.buffered
 
+proc sendQueueTarget*(a: SctpAssociation): int {.inline.} =
+  ## Leave enough queued for the next burst as cwnd grows. Credit for
+  ## actual transmission still comes from congestion and receiver windows.
+  min(BufferLimit, a.cwnd + MaxBurst * SctpMtu)
+
 proc receivedAmount*(a: SctpAssociation): int {.inline.} =
   ## Unread payload bytes, including incomplete and out-of-order messages.
   a.rxBytes
@@ -253,6 +319,7 @@ proc terminate(a: SctpAssociation, reason = "") =
   a.retryPending = 0
   a.fastAllowance = false
   a.sackPending = false
+  a.sackDue = 0
 
 proc abortAssociation(a: SctpAssociation, reason: string) =
   a.terminate(reason)
@@ -376,6 +443,7 @@ proc popMessage*(a: SctpAssociation, m: var SctpMessage): bool =
   a.rxBytes -= m.data.len
   if not a.closed and (a.advertised == 0 or a.receiveWindow - a.advertised >= MaxPayload):
     a.sackPending = true
+    a.sackDue = 0
   true
 
 proc deliver(a: SctpAssociation, f: sink Fragment) =
@@ -409,6 +477,7 @@ proc advanceReceiver(a: SctpAssociation) =
   while not a.closed and a.received.len < MaxChunks and a.gaps.pop(a.rxNext, f):
     inc a.rxNext
     a.sackPending = true
+    a.sackDue = 0
     a.deliver(move f)
 
 proc acceptData(a: SctpAssociation, flags: int, body: string) =
@@ -438,7 +507,7 @@ proc acceptData(a: SctpAssociation, flags: int, body: string) =
     a.gaps.del(far)
   if size > a.receiveWindow: return
   var f = Fragment(id: body.u16(4), ssn: body.u16(6), ppid: body.u32(8),
-                   flags: flags, data: body[12..^1])
+                   flags: flags, data: body.substr(12))
   a.rxBytes += size
   if delta > 0:
     a.gaps[tsn] = move f
@@ -450,7 +519,11 @@ proc acceptData(a: SctpAssociation, flags: int, body: string) =
 proc sack(a: SctpAssociation): string =
   # Report lowest gaps first. Duplicate reports use remaining packet space.
   var offsets = newSeqOfCap[int](a.gaps.len)
-  for tsn in a.gaps.keys: offsets.add(distance(tsn, a.rxNext) + 1)
+  for tsn in a.gaps.keys:
+    # If the completed-message queue filled while a gap was closing,
+    # rxNext is still pending. It cannot be both the first missing TSN
+    # and a selectively acknowledged packet. Keep the sender's probe live.
+    if tsn != a.rxNext: offsets.add(distance(tsn, a.rxNext) + 1)
   offsets.sort()
   const capacity = (SctpMtu - Common - 16) div 4
   var blocks = ""
@@ -472,6 +545,7 @@ proc sack(a: SctpAssociation): string =
   for j in 0..<count: body.put32(a.duplicates[j])
   a.duplicates.setLen(0)
   a.sackPending = false
+  a.sackDue = 0
   a.packet(a.peer.tag, CSack, body)
 
 proc send*(a: SctpAssociation, streamId: uint16, ppid: uint32, data: string): bool =
@@ -503,6 +577,9 @@ proc send*(a: SctpAssociation, streamId: uint16, ppid: uint32, data: string): bo
     offset += size
   true
 
+proc baseRto(a: SctpAssociation): int64 {.inline.} =
+  clamp(a.srtt + max(1'i64, 4 * a.variance), InitialRto, MaxRto)
+
 proc measure(a: SctpAssociation, ms: int64) =
   # RFC 9260 §6.3.1. Never take samples from a retransmitted chunk.
   let sample = clamp(ms, 1'i64, MaxRto)
@@ -512,7 +589,7 @@ proc measure(a: SctpAssociation, ms: int64) =
   else:
     a.variance = (3 * a.variance + abs(a.srtt - sample)) div 4
     a.srtt = (7 * a.srtt + sample) div 8
-  a.rto = clamp(a.srtt + max(1'i64, 4 * a.variance), InitialRto, MaxRto)
+  a.rto = a.baseRto
 
 proc packetBytes(item: Outgoing): int {.inline.} =
   item.packet.len - Common
@@ -632,21 +709,23 @@ proc acknowledged(a: SctpAssociation, body: string, now: int64) =
         a.credit -= a.cwnd
         a.cwnd += SctpMtu - Common
     a.cwnd = min(a.cwnd, BufferLimit)
-  if advance > 0 or highestNew >= 0: a.retries = 0
+  a.peerWindow = min(int(body.u32(4)), BufferLimit)
+  if advance > 0 or highestNew >= 0 or a.probing: a.retries = 0
+  if a.probing:
+    a.probeAnswered = true
+    if advance > 0 or a.peerWindow >= a.outgoing[0].size:
+      # Resume at the measured timeout, not the idle probe interval.
+      # Only a rejected probe needs to be sent again.
+      a.probing = false
+      a.probeAnswered = false
+      a.rto = a.baseRto
+      if advance == 0: a.queueRetry(0)
   if a.sent == 0:
     a.timer = 0
-    a.probing = false
     if a.rto > InitialRto and a.srtt == 0: a.rto = InitialRto
   elif advance > 0:
     a.timer = now + a.rto
 
-  a.peerWindow = min(int(body.u32(4)), BufferLimit)
-  if a.probing:
-    a.probeAnswered = true
-    if a.peerWindow >= a.outgoing[0].size:
-      # Promptly retry a rejected probe, without penalizing cwnd.
-      a.probing = false
-      a.queueRetry(0)
   a.advanceRetryHead()
   if a.canTransmit: a.probeAt = 0
 
@@ -673,10 +752,19 @@ proc handleReset(a: SctpAssociation, param: string) =
     a.resetPending = param
     a.resetResponse(seq, 6)
   else:
+    # An empty stream list selects all streams. A reset that names
+    # only unused streams must not end the negotiated data channel.
+    var applies = param.len == 16
+    for i in countup(16, param.len - 2, 2):
+      let id = param.u16(i)
+      if id in a.rxSequences or id in a.txSequences or
+          (a.partial.data.len > 0 and id == a.partial.id):
+        applies = true
+        break
     a.resetPending = ""
     inc a.peerResetSeq
     a.resetResponse(seq, 1)
-    a.close()
+    if applies: a.close()
 
 proc reconfigure(a: SctpAssociation, body: string) =
   var i = 0
@@ -709,10 +797,17 @@ proc validChunks(s: string): bool =
 proc receive*(a: SctpAssociation, packet: string, nowMs: int64) =
   ## Process one decrypted DTLS application record. All responses are
   ## emitted by step so synchronous traffic never recurses into DTLS.
-  if a.closed or packet.len notin (Common+4)..MaxRecord or
+  # A lost SHUTDOWN COMPLETE can cause a final ACK retry while DTLS
+  # still owns this association. Never reopen or process late DATA.
+  if a.closed and (not a.sentShutdownComplete or a.control.len != 0 or
+      packet.len != Common + 4 or ord(packet[Common]) != CShutdownAck): return
+  if packet.len notin (Common+4)..MaxRecord or
       packet.u16(0) != a.remotePort or packet.u16(2) != a.localPort or
       not checksumValid(packet) or not validChunks(packet): return
   let tag = packet.u32(4)
+  if a.closed:
+    if tag == a.tag: a.queue(a.packet(tag, CShutdownComplete, flags = 1))
+    return
   var i = Common
   while i < packet.len:
     let kind = ord(packet[i])
@@ -725,7 +820,7 @@ proc receive*(a: SctpAssociation, packet: string, nowMs: int64) =
     if reflected:
       if a.peer.tag == 0 or tag != a.peer.tag: return
     elif tag != a.tag: return
-    let body = packet[i+4 ..< i+size]
+    let body = packet.substr(i+4, i+size-1)
     i += aligned(size)
     case kind
     of CInitAck: a.handleInitAck(body)
@@ -743,7 +838,25 @@ proc receive*(a: SctpAssociation, packet: string, nowMs: int64) =
     else:
       if a.phase < opened: return
       case kind
-      of CData: a.acceptData(flags, body)
+      of CData:
+        # RFC 9260 §6.2. Pair consecutive near-MTU DATA packets during
+        # a burst. Immediately report startup, small writes, message ends,
+        # explicit ACK requests, bundled chunks, holes and duplicates.
+        if nowMs - a.lastData >= BurstIdleMs: a.burstPackets = 0
+        a.lastData = nowMs
+        let expected = a.rxNext
+        let pair = a.phase == opened and not a.sackPending and
+          a.burstPackets == WarmupPackets and a.gaps.len == 0 and
+          (flags and (ImmediateAck or EndFragment)) == 0 and
+          size >= DataHeader + MaxPayload * 4 div 5 and
+          i == packet.len and i == Common + aligned(size)
+        a.acceptData(flags, body)
+        a.sackDue = 0
+        if a.rxNext == expected + 1 and a.gaps.len == 0:
+          a.burstPackets = min(WarmupPackets, a.burstPackets + 1)
+          if pair and a.receiveWindow >= MaxRecord: a.sackDue = nowMs + SackDelayMs
+        else:
+          a.burstPackets = 0
       of CSack: a.acknowledged(body, nowMs)
       of CHeartbeat:
         if body.len in 4..(SctpMtu-Common-4) and body.u16(0) == 1 and
@@ -765,6 +878,7 @@ proc receive*(a: SctpAssociation, packet: string, nowMs: int64) =
       of CShutdownAck:
         if size == 4 and a.phase in {shuttingDown, shutdownAckSent}:
           a.terminate()
+          a.sentShutdownComplete = true
           a.queue(a.packet(a.peer.tag, CShutdownComplete))
       of CShutdownComplete:
         if size == 4 and a.phase == shutdownAckSent: a.terminate()
@@ -797,7 +911,14 @@ proc dueControl(a: SctpAssociation, now: int64) =
     a.arm(initiating, a.initPacket(false))
   if a.handshake.len == 0 or now < a.controlTime: return
   if a.controlCount >= InitAttempts:
-    a.terminate("SCTP control handshake timed out")
+    # On a peer-initiated shutdown our last ACK can outlive the peer's
+    # transport. Both directions were already drained. Losing only the
+    # final confirmation must not discard unread, cumulatively ACKed DATA.
+    if a.phase == shutdownAckSent and a.outgoing.len == 0 and
+        a.gaps.len == 0 and a.partial.data.len == 0:
+      a.terminate()
+    else:
+      a.terminate("SCTP control handshake timed out")
     return
   inc a.controlCount
   a.queue(a.handshake)
@@ -818,9 +939,9 @@ proc retransmit(a: SctpAssociation, now: int64, packets: var seq[string]) =
   # then drain the rest in TSN order as ACKs reopen the congestion window.
   if a.sent == 0: return
   if now >= a.timer:
-    if a.flight == 0 and a.retryPending > 0 and
-        a.peerWindow < a.outgoing[a.retryHead].size:
-      a.probing = true
+    # The window can close *after* DATA entered flight. A receiver
+    # answering probes is backpressured, even with no queued retries.
+    if a.peerWindow < a.outgoing[0].size: a.probing = true
     if not (a.probing and a.probeAnswered):
       inc a.retries
       if a.retries > DataRetries:
@@ -870,15 +991,14 @@ proc step*(a: SctpAssociation, nowMs: int64): seq[string] =
     a.dueControl(nowMs)
   while a.control.len > 0: result.add(a.control.popFirst())
   if a.closed: return
-  if a.sackPending: result.add(a.sack())
+  if a.sackPending and (a.phase != opened or a.sackDue == 0 or nowMs >= a.sackDue):
+    result.add(a.sack())
   if a.phase in {opened, draining, peerShuttingDown}:
     result.add(a.transmit(nowMs))
     while a.control.len > 0: result.add(a.control.popFirst())
 
-proc nextTimeoutMs*(a: SctpAssociation, nowMs: int64): int =
-  ## Relative time until step is needed. A zero also requests continuation
-  ## after a burst. Negative means wait for input from DTLS or the caller.
-  if a.control.len > 0 or a.sackPending: return 0
+proc nextSendMs(a: SctpAssociation, nowMs: int64): int =
+  if a.control.len > 0: return 0
   if a.closed: return -1
   if a.phase == initiating and a.handshake.len == 0: return 0
   if a.handshake.len > 0: return int(max(0'i64, a.controlTime - nowMs))
@@ -888,3 +1008,12 @@ proc nextTimeoutMs*(a: SctpAssociation, nowMs: int64): int =
     return int(max(0'i64, a.timer - nowMs))
   if a.outgoing.len > 0: return int(max(0'i64, a.probeAt - nowMs))
   -1
+
+proc nextTimeoutMs*(a: SctpAssociation, nowMs: int64): int =
+  ## Relative time until step is needed. A zero also requests continuation
+  ## after a burst. Negative means wait for input from DTLS or the caller.
+  result = a.nextSendMs(nowMs)
+  if a.sackPending:
+    if a.phase != opened or a.sackDue == 0: return 0
+    let delay = int(max(0'i64, a.sackDue - nowMs))
+    if result < 0 or delay < result: result = delay

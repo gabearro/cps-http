@@ -3,7 +3,7 @@
 
 import std/strutils
 import cps/[runtime, eventloop, transform]
-import cps/io/[tcp, streams, buffered, timeouts]
+import cps/io/[tcp, udp, streams, buffered, timeouts]
 import cps/http/client/http1 as clientHttp
 import cps/http/client/webrtc as clientRtc
 import cps/http/server/types
@@ -180,6 +180,45 @@ proc stalled(cancelRequest: bool): CpsVoidFuture {.cps.} =
 finish withTimeout(stalled(true), 6000)
 finish withTimeout(stalled(false), 6000)
 echo "PASS: deadline and cancellation close pending HTTP signaling"
+
+block cancelServerAnswer:
+  # Hold gathering open with a silent loopback-only STUN endpoint.
+  let sink = newUdpSocket()
+  sink.bindAddr(Loopback, 0)
+  defer: sink.close()
+  let caller = newWebRtcClient(bindIp = Loopback)
+  let offer = runCps(caller.localDescription())
+  caller.abort()
+  let req = newOwnedRequest("POST", "/webrtc", SdpHeaders, offer)
+  let answer = req.answerWebRtcRequest(bindIp = Loopback, publicOnly = false,
+    iceServers = @["stun:127.0.0.1:" & $sink.localPort])
+  doAssert not answer.finished
+  answer.cancel()
+  for i in 1..4: discard getEventLoop().poll()
+  doAssert answer.isCancelled and getEventLoop().stats.callbackErrors == 0
+  doAssert getEventLoop().userIoHandleCount == 0
+  doAssert getEventLoop().pendingTimerCount == 0
+  echo "PASS: cancelling a server answer releases gathering before the deadline"
+
+proc throwingClose() =
+  let loop = getEventLoop()
+  let read = newCpsFuture[string]()
+  read.ensureShared()
+  let signal = AsyncStream(
+    readProc: proc(s: AsyncStream, size: int): CpsFuture[string] = read,
+    writeProc: proc(s: AsyncStream, data: string): CpsVoidFuture = completedVoidFuture(),
+    closeProc: proc(s: AsyncStream) = raise newException(AsyncIoError, "close failed"))
+  let setup = signal.connectWebRtc(Loopback, 80, bindIp = Loopback, publicOnly = false)
+  doAssert not setup.finished
+  setup.cancel()
+  for i in 1..4: discard loop.poll()
+  doAssert setup.isCancelled and signal.closed
+  doAssert loop.userIoHandleCount == 0 and loop.pendingTimerCount == 0
+  doAssert loop.stats.callbackErrors == 0
+  read.cancel()
+
+throwingClose()
+echo "PASS: a failed HTTP close cannot strand WebRTC setup on cancellation"
 
 when defined(testWebRtcMt):
   shutdownMtRuntime(reactor)

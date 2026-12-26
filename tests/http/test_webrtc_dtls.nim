@@ -1,7 +1,7 @@
 ## Exercise DTLS entirely in memory. Drop or replay whole ICE datagrams,
 ## without requiring a network, external certificates, or a relay.
 
-import std/[os, strutils]
+import std/[algorithm, os, strutils]
 import cps/http/shared/private/webrtc_dtls
 
 template expectDtlsError(body: untyped) =
@@ -84,6 +84,37 @@ block timeout:
   for packet in a.send("ok"):
     doAssert b.receive(packet).plaintext == @["ok"]
   echo "PASS: DTLS lost first flight and fragmented handshake"
+
+block finalFlightLoss:
+  let client = newWebRtcDtls(512)
+  let server = newWebRtcDtls(512)
+  defer:
+    client.close()
+    server.close()
+  discard server.start(client.fingerprint, false)
+  let hello = client.start(server.fingerprint, true)
+  var fragments = server.deliver(hello, 512)
+  doAssert fragments.len > 1
+  fragments.reverse()
+  let cert = client.deliver(fragments, 512)
+  let lost = server.deliver(cert, 512)
+  doAssert lost.len > 0 and server.connected and not client.connected
+  # The server is already open and has stopped ticking. It must still
+  # answer a repeated client flight when its own final datagram was lost.
+  for attempt in 1..40:
+    sleep(50)
+    let retry = client.tick()
+    if retry.len > 0:
+      discard client.deliver(server.deliver(retry, 512), 512)
+      if client.connected: break
+  doAssert client.connected
+  # A single datagram can carry several records ending with close_notify.
+  let first = client.send("first")[0]
+  let second = client.send("second")[0]
+  let close = client.shutdown()[0]
+  let received = server.receive(first & second & close)
+  doAssert received.plaintext == @["first", "second"] and server.closed
+  echo "PASS: DTLS reordered fragments, lost final flight and records before EOF"
 
 block rejectedIdentities:
   for rejectServer in [false, true]:
