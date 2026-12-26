@@ -1,0 +1,7 @@
+nimTitle	webrtc	cps/http/shared/webrtc.html	module cps/http/shared/webrtc		0
+nim	WebRtcStream	cps/http/shared/webrtc.html#WebRtcStream	type WebRtcStream		33
+nim	abort	cps/http/shared/webrtc.html#abort,WebRtcStream	proc abort(s: WebRtcStream)		492
+nim	newWebRtcStream	cps/http/shared/webrtc.html#newWebRtcStream,bool,seq[string],string,string,WebRtcCandidateFilter,int	proc newWebRtcStream(initiator: bool; iceServers: seq[string] = @[]; bindIp = "";\n                label = "data"; publicOnly = false;\n                candidateFilter: WebRtcCandidateFilter = nil; timeoutMs = 60000): WebRtcStream		503
+nim	setRemoteDescription	cps/http/shared/webrtc.html#setRemoteDescription,WebRtcStream,string	proc setRemoteDescription(s: WebRtcStream; sdp: string)		521
+nim	localDescription	cps/http/shared/webrtc.html#localDescription,WebRtcStream	proc localDescription(s: WebRtcStream): CpsFuture[string]		541
+nim	waitOpen	cps/http/shared/webrtc.html#waitOpen,WebRtcStream	proc waitOpen(s: WebRtcStream): CpsVoidFuture		561

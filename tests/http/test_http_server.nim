@@ -63,42 +63,176 @@ proc generateTestCert(): (string, string) =
     assert exitCode == 0, "Failed to generate test certificate"
   result = (certFile, keyFile)
 
+static:
+  # String-only callers can validate fields at compile time.
+  const text = repeat("q", 4096)
+  doAssert isValidHeaderValue("") and isValidHeaderValue("az\t :\xff")
+  doAssert isValidHeaderValue(text) and not isValidHeaderValue(text & "\x7f")
+  doAssert not isValidHeaderValue("a\0b") and not isValidHeaderValue("a\nb")
+
+block testHeaderComparisons:
+  var left = "X-a"
+  var right = "x-A"
+  for a in 0 .. 255:
+    for b in 0 .. 255:
+      left[2] = char(a)
+      right[2] = char(b)
+      let same = toLowerAscii(left[2]) == toLowerAscii(right[2])
+      doAssert eqCaseInsensitive(left, right) == same
+      doAssert eqCaseInsensitive(view(left), right) == same
+      doAssert eqCaseInsensitive(view(left), view(right)) == same
+  doAssert eqCaseInsensitive(default(ByteView), "")
+  doAssert not eqCaseInsensitive(view("close"), "closed")
+  echo "PASS: Header comparisons fold only ASCII letters"
+
+block testHttpFieldTokenLists:
+  proc parseList(field: string): string =
+    let stream = newBufferStream().AsyncStream
+    defer: stream.close()
+    let reader = newBufferedReader(stream, 7)
+    stream.write("POST /items HTTP/1.1\r\nHost: test\r\n" & field &
+      "\r\n\r\n3\r\nabc\r\n0\r\n\r\n").read()
+    try:
+      let req = runCps(http1_server.parseRequest(stream, reader, HttpServerConfig()))
+      result = req.body.toString()
+    except CatchableError as err:
+      result = err.msg
+  doAssert parseList("Transfer-Encoding:\tChUnKeD \t") == "abc"
+  doAssert parseList("Transfer-Encoding: chunked,\tchunked") == "Bad Request"
+  doAssert parseList("Transfer-Encoding: ,chunked") == "Bad Request"
+  doAssert parseList("Expect: 100-continue, \tother") == "Expectation Failed"
+  echo "PASS: Field lists preserve whitespace, duplicate and empty token handling"
+
+block testHeaderNameBytes:
+  const token = Letters + Digits + {'!', '#', '$', '%', '&', '\'', '*', '+',
+                                    '-', '.', '^', '_', '`', '|', '~'}
+  for octet in 0 .. 255:
+    let ch = char(octet)
+    let name = "X-" & ch & "-name"
+    let line = name & ": field"
+    let valid = ch in token
+    doAssert isValidHeaderName(name) == valid
+    doAssert isValidHeaderName(view(name)) == valid
+    let expected = if valid: name.len elif ch == ':': 2 else: 0
+    doAssert http1FieldNameLength(view(line)) == expected
+  for line in ["", ":", " : value", "no-colon", "a\x00b: value"]:
+    doAssert http1FieldNameLength(view(line)) == 0
+  echo "PASS: HTTP field names and separators agree for all bytes"
+
+
+block testHeaderValueBytes:
+  doAssert isValidHeaderValue("") and isValidHeaderValue(ByteView())
+  for size in [1, 7, 23, 127, 128, 129, 255, 256, 257, 4096]:
+    var value = repeat('x', size)
+    # The bytes just outside this borrowed range would be invalid inside it.
+    var frame = "\0" & value & "\0"
+    for pos in [0, size div 2, size - 1]:
+      for code in 0 .. 255:
+        let c = char(code)
+        value[pos] = c
+        frame[pos + 1] = c
+        let valid = c in {'\t', ' '..'~', '\x80'..'\xff'}
+        doAssert isValidHeaderValue(value) == valid
+        doAssert isValidHeaderValue(view(frame)[1 .. size]) == valid
+      value[pos] = 'x'
+      frame[pos + 1] = 'x'
+  echo "PASS: Owned and borrowed header values agree at block boundaries"
+
+block testFieldWhitespaceAndBoundaries:
+  let text = repeat("a", 127) & "\t" & repeat("b", 128) & ":tail"
+  let stream = newBufferStream().AsyncStream
+  let reader = newBufferedReader(stream, 128)
+  let config = HttpServerConfig(maxRequestBodySize: 4096, readTimeoutMs: 2000)
+  stream.write("POST /field HTTP/1.1\r\nHost: local\r\nX-Empty:\t  \r\n" &
+    "X-Note:\t " & text & " \t\r\nTransfer-Encoding: chunked\r\n\r\n" &
+    "3\r\none\r\n0\r\nX-End:\t " & text & " \t\r\nX-Blank:\r\n\r\n").read()
+  let req = runCps(http1_server.parseRequest(stream, reader, config))
+  doAssert req.body == "one" and req.headers.len == 4
+  doAssert req.headers[1].name == "X-Empty" and req.headers[1].value.len == 0
+  doAssert req.getHeader("X-Note") == text
+  stream.close()
+  echo "PASS: Header and trailer lines with empty and long values"
+
+block testIndexedHeaderLookup:
+  # Each short line can be indexed independently of the preceding long one.
+  # The remaining lines must keep working after the fixed prefix fills.
+  for size in [0, 1, 252, 253, 254, 255, 256, 511]:
+    let first = repeat('u', size)
+    let raw = "hOsT: h\r\nX:" & first & "\r\nY_z:  ok\t \r\nY^z: two\r\n" &
+      "Foo: seen:first\r\nFOO: later\r\nFoo-2: a\r\nA: tail\r\nLast: end"
+    for cap in [13, 4096]:
+      let stream = newBufferStream().AsyncStream
+      let reader = newBufferedReader(stream, cap)
+      stream.write("POST / HTTP/1.1\r\n" & raw & "\r\nContent-Length: 4\r\n\r\ndata").read()
+      let req = runCps(http1_server.parseRequest(stream, reader, HttpServerConfig()))
+      doAssert req.headers.len == 10 and req.body == "data"
+      doAssert req.getHeader("HoST") == "h"
+      doAssert req.getHeader("x") == first
+      doAssert req.getHeader("y_Z") == "ok" and req.getHeader("y^Z") == "two"
+      doAssert req.getHeader("y~Z").len == 0
+      doAssert req.getHeader("foo") == "seen:first"
+      doAssert req.getHeader("Foo: seen").len == 0
+      doAssert req.getHeader("A") == "tail" and req.getHeader("LAST") == "end"
+      doAssert req.getHeader("Content-Length") == "4"
+      var count = 0
+      for (key, value) in req.headers:
+        let dynamic = key.toString().toUpperAscii()
+        doAssert req.getHeader(dynamic) == (if count == 5: view("seen:first") else: value)
+        doAssert req.headers[count] == (key, value)
+        inc count
+      doAssert count == 10
+      stream.close()
+
+  let pairs = @[(":method", "GET"), (":protocol", "ws"), ("Y_z", "yes"), ("x", "one")]
+  let decoded = HttpRequest(headers: sharedHeaders(pairs))
+  doAssert decoded.getHeader(":method").len == 0
+  doAssert decoded.getHeader(":protocol") == "ws"
+  doAssert decoded.getHeader("y_Z") == "yes"
+  let owned = newOwnedRequest("GET", "/", headers = pairs)
+  doAssert owned.getHeader("y_Z") == "yes"
+  doAssert owned.getHeader("X") == "one"
+  echo "PASS: Header lookups preserve wire order, punctuation and long lines"
+
 block testPipelineProgress:
-  # No socket stalls, slow handlers or deferred writes provide a natural
-  # yield. Already queued work must run before the last request completes.
-  const count = 512
-  let loop = getEventLoop()
-  var requests: string
-  for i in 0 ..< count:
-    requests.add "GET /item/" & $i & " HTTP/1.1\r\nHost: local\r\n\r\n"
-  var supplied = false
-  var replies = 0
-  var atCallback, atTimer = -1
-  let stream = AsyncStream()
-  stream.readIntoProc = proc(s: AsyncStream, dest: pointer, cap: int): int =
-    if supplied: return 0
-    doAssert requests.len <= cap
-    copyMem(dest, unsafeAddr requests[0], requests.len)
-    supplied = true
-    requests.len
-  stream.writevBorrowedProc = proc(s: AsyncStream, head: pointer, headLen: int,
-                                   body: pointer, size: int): CpsVoidFuture =
-    let expected = "/item/" & $replies
-    doAssert headLen > 0 and size == expected.len
-    doAssert equalMem(body, unsafeAddr expected[0], size)
-    inc replies
-    cachedCompletedVoidFuture()
-  let respond: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
-    completedFuture(newResponse(200, req.path))
-  loop.scheduleCallback(proc() = atCallback = replies)
-  loop.registerTimer(0, proc() = atTimer = replies)
-  let work = handleHttp1Connection(stream,
-    HttpServerConfig(initialReadBufferBytes: requests.len), respond)
-  runCps(work)
-  doAssert stream.closed and replies == count
-  doAssert atCallback > 0 and atCallback < count
-  doAssert atTimer > 0 and atTimer < count
-  doAssert not loop.hasWork()
+  proc check(count: int, slow: bool) =
+    # All reads and writes complete inline. Check that the time limit also
+    # applies to a short pipeline, below the request count limit.
+    let loop = getEventLoop()
+    var requests: string
+    for i in 0 ..< count:
+      requests.add "GET /item/" & $i & " HTTP/1.1\r\nHost: local\r\n\r\n"
+    var supplied = false
+    var replies = 0
+    var atCallback, atTimer = -1
+    let stream = AsyncStream()
+    stream.readIntoProc = proc(s: AsyncStream, dest: pointer, cap: int): int =
+      if supplied: return 0
+      doAssert requests.len <= cap
+      copyMem(dest, unsafeAddr requests[0], requests.len)
+      supplied = true
+      requests.len
+    stream.writevBorrowedProc = proc(s: AsyncStream, head: pointer, headLen: int,
+                                     body: pointer, size: int): CpsVoidFuture =
+      let expected = "/item/" & $replies
+      doAssert headLen > 0 and size == expected.len
+      doAssert equalMem(body, unsafeAddr expected[0], size)
+      inc replies
+      cachedCompletedVoidFuture()
+    let respond: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+      if slow and replies < 2: sleep(1)
+      completedFuture(newResponse(200, req.path))
+    loop.scheduleCallback(proc() = atCallback = replies)
+    loop.registerTimer(0, proc() = atTimer = replies)
+    let work = handleHttp1Connection(stream,
+      HttpServerConfig(initialReadBufferBytes: requests.len), respond)
+    runCps(work)
+    doAssert stream.closed and replies == count
+    doAssert atCallback > 0 and atCallback < count
+    doAssert atTimer > 0 and atTimer < count
+    doAssert not loop.hasWork()
+    if slow: doAssert atCallback == 1
+  check(512, false)
+  check(8, true)
   echo "PASS: a long pipeline yields to queued callbacks and timers in order"
 
 block testBufferedAndSplitBodies:
@@ -130,6 +264,61 @@ block testBufferedAndSplitBodies:
     doAssert err.msg == "Payload Too Large"
   stream.close()
   echo "PASS: Fixed-length requests survive splits, buffer growth and size limits"
+
+block testKeepAliveBodyLengths:
+  proc message(length, payload: string, repeated = ""): string =
+    result = "POST /in HTTP/1.1\r\nHost: test\r\nContent-Length:\t " & length & " \t\r\n"
+    if repeated.len != 0: result.add "Content-Length: " & repeated & "\r\n"
+    result.add "\r\n" & payload
+
+  proc check(length, payload: string, code: int, split = false, second = "") =
+    # Two equal-sized headers let the connection remember the field positions.
+    let width = length.len
+    let repeated = if second.len != 0: "02" else: ""
+    let warmup = message(align("1", width, '0'), "x", if repeated.len > 0: "01" else: "") &
+                 message(align("2", width, '0'), "yz", repeated)
+    let stream = AsyncStream()
+    let last = message("00", "") & message("03", "end")
+    let first = warmup & message(length, payload, second) & (if split: "" else: last)
+    var supplied = false
+    var replies, bodies: seq[string]
+    let remaining = newCpsFuture[string]()
+    stream.readIntoProc = proc(s: AsyncStream, dest: pointer, size: int): int =
+      if supplied:
+        if split and not remaining.finished: return -1
+        return 0
+      doAssert first.len <= size
+      copyMem(dest, unsafeAddr first[0], first.len)
+      supplied = true
+      first.len
+    stream.readProc = proc(s: AsyncStream, size: int): CpsFuture[string] = remaining
+    stream.writeProc = proc(s: AsyncStream, data: string): CpsVoidFuture =
+      replies.add data
+      cachedCompletedVoidFuture()
+    let handler: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+      bodies.add req.body.toString()
+      completedFuture(newResponse(200, "ok"))
+    let done = handleHttp1Connection(stream, HttpServerConfig(maxRequestBodySize: 15), handler)
+    if split:
+      doAssert not done.finished and bodies == @["x", "yz"]
+      remaining.complete("def" & last)
+    runCps(done)
+    doAssert stream.closed and replies[^1].startsWith("HTTP/1.1 " & $code & " ")
+    if code == 200:
+      let expected = if split: payload & "def" else: payload
+      doAssert bodies == @["x", "yz", expected, "", "end"] and replies.len == 5
+    else:
+      doAssert bodies == @["x", "yz"] and replies.len == 3
+  check("15", repeat("z", 15), 200)
+  check("03", "a\0b", 200)
+  check("00", "", 200)
+  check("06", "abc", 200, split = true)
+  check("16", repeat("z", 16), 413)
+  check("1a", "a", 400)
+  check(repeat("9", 24), "", 400)
+  check("03", "abc", 400, second = "02")
+  check("03", "abc", 200, second = "03")
+  echo "PASS: keep-alive body lengths, repeated fields, fragments and following requests"
 
 block testByteViewFind:
   # Both ends of the slice have extra bytes in the original storage.
@@ -227,6 +416,230 @@ block testKeepAliveResponseRelease:
   doAssert done.finished and conn.closed
   done.read()
   echo "PASS: Keep-alive releases a large response after the write completes"
+
+block testInitialConnectionRead:
+  # Data may be waiting at accept time, arrive later, or stop in the middle
+  # of the header. Check both ownership modes on real loopback sockets.
+  let previous = localFutureDefaultEnabled()
+  let listener = tcpListen("127.0.0.1", 0)
+  var calls = 0
+  proc serveOne(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    inc calls
+    doAssert req.path == "/first" and req.getHeader("X-Ref") == "one"
+    completedFuture(newResponse(200, "ok"))
+
+  const
+    prefix = "GET /first HTTP/1.1\r\nHost: test\r\nX-"
+    suffix = "Ref: one\r\nConnection: close\r\n\r\n"
+  for local in [true, false]:
+    setLocalFutureDefault(local)
+    for scenario in ["already", "later", "partial", "too long", "timeout", "closed"]:
+      calls = 0
+      let accepting = listener.accept()
+      let client = runCps(tcpConnect("127.0.0.1", listener.localPort))
+      let peer = runCps(accepting)
+      if scenario in ["already", "partial", "too long"]:
+        let initial = case scenario
+          of "already": prefix & suffix
+          of "partial": prefix
+          else: prefix & repeat("a", 160)
+        runCps(client.AsyncStream.write(initial))
+        runCps(peer.waitReadableProc(peer))
+      let timeout = if scenario == "timeout": 25 else: 1000
+      let config = HttpServerConfig(readTimeoutMs: timeout, maxHeaderBytes: 128)
+      let done = handleHttp1Connection(peer, config, serveOne)
+      if scenario in ["partial", "later", "closed"]:
+        doAssert not done.finished and calls == 0
+        if scenario == "closed": client.closeImmediately()
+        elif scenario == "later": runCps(client.AsyncStream.write(prefix & suffix))
+        else: runCps(client.AsyncStream.write(suffix))
+      runCps(done)
+      doAssert peer.closed
+      if scenario != "closed":
+        var bytes = ""
+        while true:
+          let part = runCps(client.AsyncStream.read(1024))
+          if part.len == 0: break
+          bytes.add part
+        let code = case scenario
+          of "timeout": 408
+          of "too long": 431
+          else: 200
+        doAssert bytes.startsWith("HTTP/1.1 " & $code & " ")
+        if code == 200:
+          doAssert calls == 1 and bytes.endsWith("\r\n\r\nok")
+        else: doAssert calls == 0
+        client.closeImmediately()
+      else: doAssert calls == 0
+  listener.close()
+  setLocalFutureDefault(previous)
+  echo "PASS: initial data, delayed first bytes, limits, timeout and early close"
+
+block testConnectionPeerAndFields:
+  # The next pipelined request can start inside the callback of the last write.
+  let stream = AsyncStream()
+  var supplied = false
+  var pending: CpsVoidFuture
+  var saved: seq[string]
+  stream.readIntoProc = proc(s: AsyncStream, dst: pointer, size: int): int =
+    if supplied: return 0
+    supplied = true
+    let requests = "GET /a HTTP/1.1\r\nHost: test\r\nX-Id:\t a:b \t\r\nx-id: skip\r\n\r\n" &
+                   "GET /b HTTP/1.1\r\nHost: test\r\nX-Id-2: skip\r\nx-iD: b\r\n\r\n"
+    doAssert requests.len <= size
+    copyMem(dst, unsafeAddr requests[0], requests.len)
+    requests.len
+  stream.writevBorrowedProc = proc(s: AsyncStream, head: pointer, hn: int,
+                                   body: pointer, bn: int): CpsVoidFuture =
+    doAssert pending == nil and hn > 0 and bn > 0
+    pending = newCpsVoidFuture()
+    pending
+  let handler: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    saved.add req.remoteAddr
+    let field = req.getHeader("X-ID")
+    if req.path == "/a":
+      doAssert field == "a:b" and req.getHeader("X-Id:\t a").len == 0
+    else:
+      doAssert req.path == "/b" and field == "b"
+    completedFuture(newResponse(200, field))
+
+  var name: string
+  name.add "198.51.100.20"
+  let done = handleHttp1Connection(stream, HttpServerConfig(), handler, name)
+  name.add ".changed"
+  for i in 1 .. 2:
+    doAssert saved.len == i and not done.finished
+    let write = move(pending)
+    write.complete()
+  done.read()
+  doAssert stream.closed and saved == @["198.51.100.20", "198.51.100.20"]
+  echo "PASS: peer names and first matching fields survive pipelined writes"
+
+block testKeepAliveReplyPolicy:
+  # Span a fragmented header, a suspended handler and a blocked write.
+  # Use identical lengths across HEAD and GET so the same response head
+  # can be reused. Every message must still take its own payload policy.
+  const
+    host = "\r\nHost: test\r\n\r\n"
+    get = "GET /abc HTTP/1.1" & host
+    head = "HEAD /abc HTTP/1.1" & host
+    prefix = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"
+  let stream = AsyncStream()
+  let rest = newCpsFuture[string]()
+  let response = newCpsFuture[HttpResponseBuilder]()
+  let written = newCpsVoidFuture()
+  var supplied = false
+  var sent, seen: seq[string]
+  stream.readIntoProc = proc(s: AsyncStream, dst: pointer, size: int): int =
+    if supplied: return if rest.finished: 0 else: -1
+    let input = get & head & head & head & "GET /def HT"
+    doAssert input.len <= size
+    copyMem(dst, unsafeAddr input[0], input.len)
+    supplied = true
+    input.len
+  stream.readProc = proc(s: AsyncStream, size: int): CpsFuture[string] = rest
+  stream.writeProc = proc(s: AsyncStream, data: string): CpsVoidFuture =
+    sent.add data
+    if sent.len == 5: return written
+    cachedCompletedVoidFuture()
+  let handler: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    doAssert req.remoteAddr == "198.51.100.55"
+    seen.add req.path.toString()
+    if seen.len == 5: return response
+    completedFuture(newResponse(if seen.len in 8..9: 205 else: 200, "abc"))
+  let done = handleHttp1Connection(stream, HttpServerConfig(), handler, "198.51.100.55")
+  # A slow test build can exhaust the pipeline budget inside this batch.
+  for i in 0 ..< 8:
+    if not getEventLoop().poll(): break
+  doAssert sent == @[prefix & "abc", prefix, prefix, prefix]
+  doAssert not done.finished
+  rest.complete("TP/1.1" & host & get & get & get & get &
+    "GET /end HTTP/1.0\r\nConnection: close\r\n\r\n" & get)
+  for i in 0 ..< 8:
+    if seen.len == 5 or not getEventLoop().poll(): break
+  doAssert seen.len == 5 and seen[^1] == "/def" and sent.len == 4
+  response.complete(newResponse(200, "def"))
+  doAssert seen.len == 5 and sent[^1] == prefix & "def"
+  doAssert not done.finished
+  written.complete()
+  runCps(done)
+  doAssert stream.closed and seen.len == 10 and seen[^1] == "/end"
+  doAssert sent[5..6] == @[prefix & "abc", prefix & "abc"]
+  for i in 7..8: doAssert sent[i] == buildResponseString(newResponse(205, "abc"))
+  doAssert sent[9] == buildResponseString(newResponse(200, "abc", @[("Connection", "close")]))
+  echo "PASS: reply policy and peer across header, handler and write suspension"
+
+block testKeepAliveOffsets:
+  # A sequence of same-size headers is interrupted by front-of-buffer
+  # compaction, a delayed header and a long body spanning several fills.
+  type Expected = tuple[path, id, body: string]
+  let stream = AsyncStream()
+  var chunks: seq[string]
+  var messages: seq[Expected]
+  var next, reads, checked, writes: int
+  proc request(i, count: int): string =
+    let id = align($i, 3, '0')
+    let body = repeat(chr(1 + i), count)
+    let path = "/p" & id
+    messages.add (path, id, body)
+    "POST " & path & " HTTP/1.1\r\nHost: test\r\nX-Id: " & id &
+      "\r\nContent-Length: " & align($count, 4, '0') & "\r\n\r\n" & body
+  for i in 1..10: chunks.add request(i, i)
+  chunks.add request(11, 3) & request(12, 8)
+  let split = request(13, 4)
+  chunks.add split[0..17]
+  chunks.add split[18..^1]
+  let longBody = request(14, 1050)
+  for off in countup(0, longBody.high, 240):
+    chunks.add longBody[off ..< min(off+240, longBody.len)]
+  for i in 15..24: chunks.add request(i, 30-i)
+  stream.readIntoProc = proc(s: AsyncStream, dst: pointer, size: int): int =
+    if next == chunks.len: return 0
+    if next == 12 or next == 15: return -1
+    let chunk = chunks[next]
+    inc next
+    doAssert chunk.len <= size
+    copyMem(dst, unsafeAddr chunk[0], chunk.len)
+    chunk.len
+  stream.readProc = proc(s: AsyncStream, size: int): CpsFuture[string] =
+    let part = chunks[next]
+    inc next
+    inc reads
+    let ready = newCpsFuture[string]()
+    scheduleCallback(proc() = ready.complete(part))
+    ready
+  stream.writeProc = proc(s: AsyncStream, data: string): CpsVoidFuture =
+    doAssert data == buildResponseString(newResponse(200, messages[writes].id))
+    inc writes
+    cachedCompletedVoidFuture()
+  let handler: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    let expected = messages[checked]
+    inc checked
+    doAssert req.remoteAddr == "local" and req.path == expected.path
+    doAssert req.body == expected.body and req.getHeader("X-Id") == expected.id
+    completedFuture(newResponse(200, expected.id))
+  runCps(handleHttp1Connection(stream, HttpServerConfig(initialReadBufferBytes: 256), handler, "local"))
+  doAssert stream.closed and reads == 2 and writes == 24 and checked == 24
+  echo "PASS: request offsets and lengths survive delayed fills and buffer growth"
+
+block testResponsePrefixes:
+  for code in [100, 103, 199, 200, 201, 204, 205, 206, 304, 418, 429, 503, 599, 700]:
+    for length in [0, 1, 9, 10, 99, 100, 1000]:
+      let body = repeat("x", length)
+      for fields in [false, true]:
+        var expected = "HTTP/1.1 " & $code & " " & statusMessage(code) & "\r\n"
+        var response = newResponse(code, body)
+        if fields:
+          response.headers = @[("X-Tag", "one"), ("X-Tag", "two")]
+          expected.add "X-Tag: one\r\nX-Tag: two\r\n"
+        if code in 100 .. 199 or code in [204, 304]:
+          expected.add "\r\n"
+        elif code == 205:
+          expected.add "Content-Length: 0\r\n\r\n"
+        else:
+          expected.add "Content-Length: " & $length & "\r\n\r\n" & body
+        doAssert buildResponseString(response) == expected
+  echo "PASS: response framing with and without application fields"
 
 block testPendingResponseHeaders:
   # Resume a delayed result into a delayed write. Drop the application

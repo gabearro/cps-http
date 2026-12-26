@@ -13,11 +13,56 @@ import cps/io/streams
 import cps/io/buffered
 import cps/io/tcp
 import cps/http/server/types
+import cps/http/middleware/metrics
 import cps/http/server/http1 as http1_server
 import cps/http/server/router
 import cps/http/server/dsl
 import cps/http/shared/multipart
 import cps/http/server/testclient
+
+when defined(nimAllocStats) and compileOption("threads") and
+     declared(CpsPoll) and declared(recycleBody) and declared(onThreadDestruction):
+  block testLateWorkerCleanup:
+    # Thread shutdown hooks run in reverse order. A hook installed before
+    # the first call can still use the API after the caches are released.
+    var checked {.threadvar.}: ptr bool
+    proc response(): CpsPoll[HttpResponseBuilder] {.cps.} =
+      await cachedCompletedVoidFuture()
+      return newResponse(200, repeat('r', 1024))
+
+    proc handle() =
+      let params = queryParamsView(view("/late?x=3&y=abc&p=hold%26go"))
+      doAssert params["p"] == "hold&go"
+      var reply = response()
+      doAssert reply.future == nil and reply.value.body.len == 1024
+      reply.value.recycleBody()
+
+    proc finish() {.gcsafe, raises: [].} =
+      {.cast(gcsafe).}:
+        let start = getAllocStats()
+        try:
+          handle()
+        except Exception:
+          return
+        let stats = getAllocStats() - start
+        var live = 0
+        for key, n in fieldPairs(stats):
+          when key == "allocCount": live += n
+          elif key == "deallocCount": live -= n
+        checked[] = live == 0
+
+    proc worker(done: ptr bool) {.thread.} =
+      {.cast(gcsafe).}:
+        checked = done
+        onThreadDestruction(finish)
+        handle()
+
+    var done: bool
+    var task: Thread[ptr bool]
+    createThread(task, worker, addr done)
+    joinThread(task)
+    doAssert done
+    echo "PASS: late worker cleanup releases frames, signals, captures and responses"
 
 # ============================================================
 # Helpers
@@ -1351,33 +1396,45 @@ block testResponseViewLifetime:
   echo "PASS: DSL replies retain split, decoded and temporary request values"
 
 block testBorrowedTransportResponse:
-  # Only the connection driver can guarantee that an original request
-  # span stays alive throughout the response write.
+  # Only the connection driver retains the input until the write completes.
+  # A public result or a nested handler's future can live longer.
   let handler = router:
     post "/echo/{name}":
       respond 201, body()
     get "/echo/{name}":
       respond 200, pathParams["name"]
-  let transport = AsyncStream()
-  let reader = newBufferedReader(transport, 1024)
+
+  proc reply(h: HttpHandler, req: HttpRequest): HttpResponseBuilder =
+    let pending = pollHttpHandler(h, req, result)
+    when declared(CpsPoll):
+      doAssert pending == nil
+    else:
+      if pending != nil: result = pending.read()
+
   var payload = "body-"
   payload.add "123"
-  let post = HttpRequest(meth: view("POST"), path: view("/echo/plain"),
-    reader: reader, stream: transport, body: view(payload))
-  let echo = handler(post).read()
-  doAssert echo.statusCode == 201 and echo.body.data == post.body.data
-  let plain = HttpRequest(meth: view("GET"), path: view("/echo/plain"),
-    reader: reader, stream: transport)
-  let suffix = handler(plain).read()
-  doAssert suffix.body == "plain" and suffix.body.data == plain.path[6 ..< plain.path.len].data
+  var post = HttpRequest(meth: view("POST"), path: view("/echo/plain"),
+                         body: view(payload))
+  post.retainReplyInput(post.body)
+  let answer = reply(handler, post)
+  doAssert answer.statusCode == 201 and answer.body.data == post.body.data
+  let published = handler(post)
+  doAssert published.read().body.data != post.body.data
+  payload[0] = 'B'
+  doAssert published.read().body == "body-123"
+
+  var plain = HttpRequest(meth: view("GET"), path: view("/echo/plain"))
+  plain.retainReplyInput(plain.path)
+  let suffix = reply(handler, plain)
+  doAssert suffix.body == "plain" and suffix.body.data == plain.path[6 .. ^1].data
   var saved: seq[HttpResponseBuilder]
   for i in 100 ..< 132:
     let path = "/echo/item%20" & $i
-    let encoded = HttpRequest(meth: view("GET"), path: view(path),
-      reader: reader, stream: transport)
-    saved.add handler(encoded).read()
+    var encoded = HttpRequest(meth: view("GET"), path: view(path))
+    encoded.retainReplyInput(encoded.path)
+    saved.add reply(handler, encoded)
   for i, resp in saved: doAssert resp.body == "item " & $(i+100)
-  echo "PASS: raw request slices stay borrowed while decoded values survive the handler"
+  echo "PASS: only raw transport replies can borrow the request buffer"
 
 block testMatchedParameterLifetime:
   proc matchLocal(id: int): RouteParams =
@@ -3360,5 +3417,1301 @@ static:
   )
 echo "PASS: compile-time route pattern validation"
 
+block testHookResults:
+  var order: string
+  var captured: proc(): string {.closure.}
+  var gate: CpsVoidFuture
+  let handler = router:
+    before:
+      order.add 'b'
+      if header("X-Mode") == "stop": respond 409, "stopped"
+    after:
+      order.add 'a'
+      if statusCode == 201: pass()
+      let value = responseBody.toString()
+      captured = proc(): string = responseHeaders[0][1] & value
+      if header("X-Mode") == "replace":
+        respond 202, responseBody, responseHeaders
+    get "/teams/{team}/notes/{v}":
+      order.add 'f'
+      if gate != nil: await gate
+      respond 201, "first"
+    get "/teams/{team}/notes/{v}":
+      order.add 's'
+      respond 200, pathParams["team"] & "/" & pathParams["v"],
+        ("X-Note", queryParams["note"].toString())
+
+  let previous = localFutureDefaultEnabled()
+  for local in [true, false]:
+    setLocalFutureDefault(local)
+    for suspended in [false, true]:
+      for mode in ["stop", "replace", "keep"]:
+        order.setLen(0)
+        captured = nil
+        gate = if suspended: newCpsVoidFuture() else: nil
+        block:
+          let response = handler(newOwnedRequest("GET",
+            "/teams/lab/notes/a%20b?note=blue+sky", @[("X-Mode", mode)]))
+          if suspended:
+            doAssert response.finished == (mode == "stop")
+            gate.complete()
+          let answer = response.read()
+          if mode == "stop":
+            doAssert order == "b" and answer.statusCode == 409
+            doAssert captured == nil
+          else:
+            doAssert order == "bfabsa"
+            doAssert answer.statusCode == (if mode == "replace": 202 else: 200)
+            doAssert answer.body == "lab/a b"
+            doAssert answer.headers == @[("X-Note", "blue sky")]
+        if mode != "stop": doAssert captured() == "blue skylab/a b"
+  gate = nil
+  captured = nil
+  setLocalFutureDefault(previous)
+  echo "PASS: middleware preserves delayed passes, overrides and captured fields"
+
+block testSingleHeaderLiteral:
+  let handler = router:
+    get "/literal":
+      respond 200, "ok", ("X-Mode", "literal")
+    get "/sequence":
+      setCookie "theme", "dark"
+      respond 201, "added", @[("X-Mode", "sequence")]
+  let literal = handler(newOwnedRequest("GET", "/literal")).read()
+  doAssert literal.headers == @[("X-Mode", "literal")]
+  let response = handler(newOwnedRequest("GET", "/sequence")).read()
+  doAssert response.headers.len == 2 and response.headers[0][0] == "Set-Cookie"
+  doAssert response.headers[1] == ("X-Mode", "sequence")
+  echo "PASS: a header pair and an additional header sequence retain their values"
+
+block testInlineHeaderValues:
+  var order = ""
+  var current = "a"
+  proc field(key: string): string =
+    order.add(key)
+    if current == "raise" and key == "B":
+      raise newException(ValueError, "field failed")
+    current & key
+  let app = router:
+    get "/fields":
+      respond 201, "body", @[("X-Same", field("A")), ("X-Same", field("B")),
+                              ("X-Last", field("C"))]
+  let req = newOwnedRequest("GET", "/fields")
+  let saved = app(req)
+  doAssert order == "ABC"
+  current = "raise"
+  let failure = app(req)
+  doAssert failure.finished and order == "ABCAB"
+  doAssert not failure.hasError and failure.read().statusCode == 500
+  current = "b"
+  let next = app(req)
+  doAssert order == "ABCABABC"
+  doAssert next.read().headers == @[("X-Same", "bA"), ("X-Same", "bB"), ("X-Last", "bC")]
+  doAssert saved.read().headers == @[("X-Same", "aA"), ("X-Same", "aB"), ("X-Last", "aC")]
+  echo "PASS: reply fields evaluate in order and survive a failed later reply"
+
+block testRouterInitialization:
+  var constructions = 0
+  proc configuredPath(): string =
+    when nimvm: "/during-compilation"
+    else:
+      inc constructions
+      "/configured-" & $constructions
+
+  proc configured(): HttpHandler =
+    router:
+      group "/v2":
+        get configuredPath(): respond 200, "ok"
+      route ["GET", "POST"], configuredPath(): respond 201, "created"
+
+  let first = configured()
+  let second = configured()
+  doAssert constructions == 4
+  doAssert first(newOwnedRequest("GET", "/v2/configured-1")).read().statusCode == 200
+  doAssert first(newOwnedRequest("POST", "/configured-2")).read().statusCode == 201
+  doAssert first(newOwnedRequest("GET", "/configured-2")).read().statusCode == 201
+  doAssert second(newOwnedRequest("GET", "/v2/configured-1")).read().statusCode == 404
+  doAssert second(newOwnedRequest("GET", "/v2/configured-3")).read().statusCode == 200
+  doAssert constructions == 4
+
+  proc editable(): Router =
+    routerObj:
+      get "/cat/{id:int}": respond 200, pathParams["id"]
+  let left = editable()
+  let right = editable()
+  let handler = left.toHandler()
+  left.routes[0].segments[0].value[0] = 'b'
+  left.routes[0].segments[1].paramType = "alpha"
+  doAssert handler(newOwnedRequest("GET", "/bat/name")).read().body == "name"
+  doAssert handler(newOwnedRequest("GET", "/cat/17")).read().statusCode == 404
+  doAssert right.toHandler()(newOwnedRequest("GET", "/cat/17")).read().body == "17"
+  echo "PASS: path setup expressions and independent editable route tables"
+
+block testOrderedRouteSelection:
+  var gate = newCpsVoidFuture()
+  let routes = router:
+    get "/docs/{page:int}":
+      await gate
+      pass()
+    get "/docs/{chapter:alpha}": respond 200, pathParams["chapter"]
+    get "/docs/{name?}": respond 201, pathParams.getOrDefault("name", view("index"))
+    get "/docs/*": respond 202, "wildcard"
+    get "/docs/late/part": respond 203, "late"
+    get "/search/one": respond 200, "one"
+    get "/search/two": respond 200, "two"
+    get "/search/three": respond 200, "three"
+    get "/search/four": respond 200, "four"
+    get "/search/five": respond 200, "five"
+    get "/search/six": respond 200, "six"
+    get "/search/seven": respond 200, "seven"
+  let pending = routes(newOwnedRequest("GET", "/docs/%31%32?q=test"))
+  doAssert not pending.finished
+  doAssert routes(newOwnedRequest("GET", "/docs")).read().body == "index"
+  doAssert routes(newOwnedRequest("GET", "/docs/%61")).read().statusCode == 200
+  doAssert routes(newOwnedRequest("GET", "/docs/late/part")).read().statusCode == 202
+  doAssert routes(newOwnedRequest("GET", "/search/%73even")).read().body == "seven"
+  doAssert routes(newOwnedRequest("GET", "/search/s")).read().statusCode == 404
+  gate.complete()
+  doAssert pending.read().statusCode == 201 and pending.read().body == "12"
+  echo "PASS: typed captures, optional tails, wildcard order and delayed pass"
+
+block testCompiledHandler:
+  var calls: int
+  var gate = completedVoidFuture()
+  proc action(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.cps.} =
+    inc calls
+    await gate
+    return newResponse(200, req.getHeader("X-Ref"))
+
+  let handler = compiledHandler(action)
+  let request = newOwnedRequest("GET", "/", @[("X-Ref", "one")])
+  var response: HttpResponseBuilder
+  let ready = pollHttpHandler(handler, request, response)
+  when declared(tryPollCpsCall):
+    doAssert ready == nil
+  else:
+    if ready != nil: response = ready.read()
+  doAssert response.body == "one"
+  let first = handler(request)
+  let second = handler(request)
+  doAssert first != nil and second != nil and first != second
+  gate = newCpsVoidFuture()
+  let waiting = pollHttpHandler(handler, request, response)
+  doAssert waiting != nil and not waiting.finished
+  gate.complete()
+  doAssert waiting.read().body == "one" and calls == 4
+  echo "PASS: standalone CPS handlers expose futures to ordinary callers"
+
+block testNestedNamedMiddleware:
+  var order: string
+  var saved: HttpHandler
+  var delayed: CpsVoidFuture
+  var deferred = false
+
+  proc outer(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.cps.} =
+    order.add 'O'
+    saved = next
+    var reply = await next(req)
+    order.add 'o'
+    reply.headers.add ("Outer", "yes")
+    return reply
+
+  proc inner(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.cps.} =
+    order.add 'I'
+    if deferred: await delayed
+    var reply = await next(req)
+    order.add 'i'
+    reply.headers.add ("Inner", "yes")
+    return reply
+
+  let h = router:
+    before:
+      order.add 'B'
+    after:
+      order.add 'A'
+    use outer
+    use inner
+    get "/find/{term}":
+      order.add 'R'
+      respond 200, pathParams["term"]
+
+  let first = newOwnedRequest("GET", "/find/original")
+  let second = newOwnedRequest("GET", "/find/second")
+  var value: HttpResponseBuilder
+  let immediate = pollHttpHandler(h, first, value)
+  when declared(cpsAwaitVia) and declared(tryPollCpsCall):
+    doAssert immediate == nil
+  else:
+    if immediate != nil: value = immediate.read()
+  doAssert value.body == "original" and order == "BOIRAio"
+  doAssert value.headers == @[("Inner", "yes"), ("Outer", "yes")]
+  let held = saved
+  delayed = newCpsVoidFuture()
+  deferred = true
+  let later = h(second)
+  doAssert not later.finished and order == "BOIRAioBOI"
+  deferred = false
+  let a = held(second)
+  let b = held(second)
+  doAssert a != nil and b != nil and a != b
+  doAssert a.read().body == "original" and b.read().headers == @[("Inner", "yes")]
+  delayed.complete()
+  doAssert later.read().body == "second" and later.read().headers == value.headers
+  doAssert order == "BOIRAioBOIIRAiIRAiRAio"
+  saved = nil
+  echo "PASS: named middleware preserves hook order, saved callbacks and pending results"
+
+block testNextCapturesAcrossBufferReuse:
+  var saved: seq[HttpHandler]
+  var pending: CpsFuture[HttpResponseBuilder]
+  var gate: CpsVoidFuture
+  var mode = 0
+  let fresh = newOwnedRequest("GET", "/other")
+  proc retain(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.cps.} =
+    if mode == 1:
+      saved.add next
+    elif mode == 2:
+      pending = next(fresh)
+      return newResponse(202, "later")
+    elif mode == 3:
+      let first = await next(req)
+      var second = await next(req)
+      second.headers.add ("Previous", first.body.toString())
+      return second
+    return await next(req)
+  let app = router:
+    use retain
+    get "/find/{group}/{key}/{id}":
+      if mode == 2: await gate
+      respond 200, pathParams["group"].toString() & ":" &
+        pathParams["id"].toString() & ":" & queryParams.getOrDefault("q").toString()
+
+  proc run(h: HttpHandler, target: string): HttpResponseBuilder =
+    var raw = target
+    raw[0] = '/'
+    var req = HttpRequest(meth: view("GET"), path: view(raw))
+    req.retainReplyInput(req.path)
+    let reply = pollHttpHandler(h, req, result)
+    when declared(cpsAwaitVia) and declared(tryPollCpsCall):
+      doAssert reply == nil
+    else:
+      if reply != nil: result = reply.read()
+    # The next read may overwrite the previous target immediately.
+    for i in 0 ..< raw.len: raw[i] = 'x'
+
+  mode = 1
+  doAssert run(app, "/find/a/k/one?q=initial").body == "a:one:initial"
+  doAssert run(app, "/find/b+two/k/2?q=x%20y").body == "b two:2:x y"
+  mode = 2
+  gate = newCpsVoidFuture()
+  doAssert run(app, "/find/c/k/3?q=hold").statusCode == 202
+  doAssert not pending.finished
+  mode = 0
+  for i in 0 ..< 20:
+    doAssert run(app, "/find/d/key/4?q=another").body == "d:4:another"
+  gate.complete()
+  doAssert pending.read().body == "c:3:hold"
+  doAssert saved[0](fresh).read().body == "a:one:initial"
+  doAssert saved[1](fresh).read().body == "b two:2:x y"
+  mode = 3
+  doAssert ("Previous", "d:4:new") in run(app, "/find/d/key/4?q=new").headers
+  saved.setLen(0)
+  echo "PASS: next retains its captures across reuse, repeated calls and suspension"
+
+block testClosedMethodFallback:
+  var events: string
+  var gate: CpsVoidFuture
+  let app = router:
+    head "/data/{id:int}":
+      events.add 'h'
+      await gate
+      pass()
+    route ["POST", "GET", "POST", "PUT"], "/data/{id:int}":
+      events.add 'r'
+      respond 200, pathParams["id"]
+    any "/next/{id}":
+      events.add 'm'
+      pass()
+    get "/next/{id}":
+      events.add 'g'
+      respond 200, "ok"
+    get "/read/{id:int}":
+      events.add 'i'
+      respond 200, header("X-Ref")
+  proc getReply(h: HttpHandler, verb, target: string): HttpResponseBuilder =
+    h(newOwnedRequest(verb, target, @[("X-Ref","sample")])).read()
+
+  let listed = getReply(app, "OPTIONS", "/data/%34%32")
+  doAssert listed.statusCode == 204 and ("Allow","HEAD, POST, GET, PUT") in listed.headers
+  let bad = getReply(app, "PATCH", "/data/42")
+  doAssert bad.statusCode == 405 and ("Allow","HEAD, POST, GET, PUT, OPTIONS") in bad.headers
+  doAssert getReply(app, "DELETE", "/data/bad").statusCode == 404
+  let missing = getReply(app, "HEAD", "/missing")
+  doAssert missing.statusCode == 404 and missing.body.len == 0
+  doAssert events.len == 0
+  gate = newCpsVoidFuture()
+  let delayed = app(newOwnedRequest("HEAD", "/data/012"))
+  doAssert events == "h" and not delayed.finished
+  gate.complete()
+  let passed = delayed.read()
+  doAssert events == "hr" and passed.body.len == 0
+  doAssert ("Content-Length", "3") in passed.headers
+  let reused = getReply(app, "HEAD", "/next/1")
+  doAssert events == "hrmg" and ("Content-Length","2") in reused.headers
+  let implicit = getReply(app, "HEAD", "/read/1")
+  doAssert events == "hrmgi" and ("Content-Length","6") in implicit.headers
+
+  let mutable = routerObj:
+    get "/custom": respond 200, "ok"
+  for verb in ["MOVE", "GET", "MOVE", "X-Label"]:
+    var other = mutable.routes[0]
+    other.meth = verb
+    mutable.routes.add other
+  let custom = getReply(mutable.toHandler(), "OPTIONS", "/custom")
+  doAssert ("Allow", "GET, MOVE, X-Label, HEAD") in custom.headers
+  echo "PASS: method fallback preserves order, implicit HEAD and delayed pass"
+
+block testResponseConstructors:
+  type
+    Fields = seq[(string, string)]
+    TextBuilder = proc(code: int, data: sink string,
+                       fields: Fields): HttpResponseBuilder {.nimcall.}
+    ViewBuilder = proc(code: int, data: ByteView,
+                       fields: Fields): HttpResponseBuilder {.nimcall.}
+  let textBuilder: TextBuilder = newResponse
+  let viewBuilder: ViewBuilder = newResponse
+  var fields = @[("X-Key", "initial" & $42)]
+  let input = "hello"
+  let a = textBuilder(201, input, fields)
+  let b = viewBuilder(202, view(input), fields)
+  var c = newResponse(203, input, fields)
+  var d = newResponse(204, view(input), fields)
+  fields[0][1].add " mutation"
+  c.headers[0][1].add " text"
+  d.headers[0][1].add " view"
+  doAssert a.headers[0][1] == "initial42" and b.headers == a.headers
+  doAssert c.headers[0][1] == "initial42 text" and d.headers[0][1] == "initial42 view"
+  doAssert a.body == input and b.body == input and fields[0][1] == "initial42 mutation"
+  const fixed = @[("Vary", "Accept")]
+  var literal = newResponse(200, headers = fixed)
+  literal.headers[0][1].add "-Encoding"
+  doAssert fixed[0][1] == "Accept"
+  echo "PASS: constructor procedure types, caller-owned headers and static values"
+
+block testPublishedMiddlewareResult:
+  var released: CpsVoidFuture
+  var saved: CpsFuture[HttpResponseBuilder]
+  proc remember(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+    saved = next(req)
+    saved
+  let nested = router:
+    get "/data/{id}":
+      await released
+      respond 200, pathParams["id"]
+  let outer = router:
+    get "/data/{id}":
+      saved = nested(req)
+      await released
+      respond 200, pathParams["id"]
+  let wrapped = router:
+    use remember
+    get "/data/{id}":
+      await released
+      respond 200, pathParams["id"]
+  var held: HttpResponseBuilder
+  let observed = router:
+    after:
+      await released
+      held = resp
+    get "/data/{id}":
+      respond 200, pathParams["id"]
+
+  for app in [outer, wrapped, observed]:
+    for ready in [true, false]:
+      released = newCpsVoidFuture()
+      if ready: released.complete()
+      var text = newStringOfCap(32)
+      text.add "/data/1234"
+      var req = HttpRequest(meth: view("GET"), path: view(text))
+      req.retainReplyInput(req.path)
+      var response: HttpResponseBuilder
+      let pending = pollHttpHandler(app, req, response)
+      if app != observed: doAssert saved != nil and saved.finished == ready
+      if not ready:
+        doAssert pending != nil and not pending.finished
+        released.complete()
+      if pending != nil: response = pending.read()
+      doAssert response.body == "1234"
+      # Simulate the transport receiving the next request.
+      text[6] = '9'
+      doAssert req.path == "/data/9234"
+      if app == observed: doAssert held.body == "1234"
+      else: doAssert saved.read().body == "1234"
+      saved = nil
+  released = nil
+  echo "PASS: nested handlers, middleware and after hooks keep their own responses"
+
+block testHookSuspensions:
+  var beforeGate, bodyGate, afterGate: CpsVoidFuture
+  var steps: string
+  let app = router:
+    before:
+      await beforeGate
+      steps.add 'b'
+      doAssert queryParams["q"] == "a&b"
+    after:
+      await afterGate
+      steps.add 'a'
+      respond 202, responseBody, responseHeaders
+    get "/items/{id}":
+      await bodyGate
+      steps.add 'h'
+      respond 200, pathParams["id"], @[("X-Name", queryParams["q"].toString())]
+    onError:
+      steps.add 'e'
+      respond 409, errorMessage()
+
+  let req = newOwnedRequest("GET", "/items/x+y?q=a%26b")
+  for i in 0 ..< 8:
+    steps = ""
+    beforeGate = newCpsVoidFuture()
+    bodyGate = newCpsVoidFuture()
+    afterGate = newCpsVoidFuture()
+    let gates = [beforeGate, bodyGate, afterGate]
+    for j, gate in gates:
+      if (i and (1 shl j)) == 0: gate.complete()
+    var answer: HttpResponseBuilder
+    let response = pollHttpHandler(app, req, answer)
+    when declared(CpsPoll):
+      doAssert (response == nil) == (i == 0)
+    for gate in gates:
+      if not gate.finished:
+        doAssert response != nil and not response.finished
+        gate.complete()
+    if response != nil: answer = response.read()
+    doAssert steps == "bha" and answer.statusCode == 202
+    doAssert answer.body == "x y" and answer.headers == @[("X-Name", "a&b")]
+  for cancel in [true, false]:
+    steps = ""
+    afterGate = newCpsVoidFuture()
+    let response = app(req)
+    doAssert not response.finished and steps == "bh"
+    if cancel:
+      response.cancel()
+      afterGate.complete()
+      doAssert steps == "bh" and response.isCancelled
+    else:
+      afterGate.fail(newException(ValueError, "late failure"))
+      doAssert steps == "bhe" and response.read().body == "late failure"
+  echo "PASS: inline and suspended hooks run once and honor errors and cancellation"
+
+block testConcurrentResponseStorage:
+  # Hold pointers just as a transport does while the peer is slow. Let a
+  # second connection on the same thread finish several writes first.
+  type Wire = ref object of AsyncStream
+    queue: seq[string]
+    index: int
+    sending: CpsVoidFuture
+    head, body: pointer
+    headLen, bodyLen: int
+
+  proc receive(stream: AsyncStream, dst: pointer, size: int): int =
+    let wire = Wire(stream)
+    if wire.index == wire.queue.len: return 0
+    let data = "GET /notes/" & wire.queue[wire.index] & " HTTP/1.1\r\nHost: test\r\n\r\n"
+    inc wire.index
+    doAssert data.len <= size
+    copyMem(dst, unsafeAddr data[0], data.len)
+    data.len
+
+  proc waitForWrite(stream: AsyncStream, first: pointer, n: int, second: pointer,
+                    m: int): CpsVoidFuture =
+    let wire = Wire(stream)
+    doAssert wire.sending == nil
+    wire.head = first
+    wire.headLen = n
+    wire.body = second
+    wire.bodyLen = m
+    wire.sending = newCpsVoidFuture()
+    wire.sending
+
+  proc finish(wire: Wire, body: string) =
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: " & $body.len & "\r\n\r\n"
+    doAssert wire.headLen == head.len and wire.bodyLen == body.len
+    doAssert equalMem(wire.head, unsafeAddr head[0], head.len)
+    doAssert equalMem(wire.body, unsafeAddr body[0], body.len)
+    let pending = move(wire.sending)
+    pending.complete()
+
+  var retained, retainedPath: HttpResponseBuilder
+  let app = router:
+    after:
+      if responseBody == "note-saved": retained = resp
+      if responseBody == "raw": retainedPath = resp
+    get "/notes/{id}":
+      if pathParams["id"] == "raw": respond 200, pathParams["id"]
+      respond 200, "note-" & pathParams["id"]
+  let cfg = HttpServerConfig(initialReadBufferBytes: 1024)
+  let a = Wire(readIntoProc: receive, writevBorrowedProc: waitForWrite, queue: @["first"])
+  let b = Wire(readIntoProc: receive, writevBorrowedProc: waitForWrite,
+               queue: @["saved", "raw", "last"])
+  let left = handleHttp1Connection(a, cfg, app)
+  let right = handleHttp1Connection(b, cfg, app)
+  doAssert not left.finished and not right.finished
+  b.finish("note-saved")
+  b.finish("raw")
+  b.finish("note-last")
+  doAssert right.finished and not right.hasError and not left.finished
+  a.finish("note-first")
+  doAssert left.finished and not left.hasError and retained.body == "note-saved"
+  doAssert retainedPath.body == "raw"
+  # A custom next() can publish its future, a copy of the value, or both.
+  # Subsequent requests reuse the connection and release their own results.
+  var future: CpsFuture[HttpResponseBuilder]
+  var copy: HttpResponseBuilder
+  proc save(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+    result = next(req)
+    if req.path == "/notes/future": future = result
+    if req.path == "/notes/value": copy = result.read()
+  let custom = router:
+    use save
+    get "/notes/{id}": respond 200, pathParams["id"]
+  let previous = localFutureDefaultEnabled()
+  for local in [true, false]:
+    setLocalFutureDefault(local)
+    # Cancelling the driver does not end an outstanding transport borrow.
+    # Keep both the direct result and an ordinary future alive through it.
+    for selected in [app, custom]:
+      let stalled = Wire(readIntoProc: receive, writevBorrowedProc: waitForWrite,
+                         queue: @["pending", "unused"])
+      var cancelled = handleHttp1Connection(stalled, cfg, selected)
+      doAssert stalled.sending != nil
+      cancelled.cancel()
+      doAssert cancelled.isCancelled and not stalled.sending.finished
+      cancelled = nil
+      let other = Wire(readIntoProc: receive, writevBorrowedProc: waitForWrite,
+                       queue: @["another", "changed"])
+      let running = handleHttp1Connection(other, cfg, selected)
+      let prefix = if selected == app: "note-" else: ""
+      for label in other.queue: other.finish(prefix & label)
+      doAssert running.finished and not running.hasError
+      stalled.finish(prefix & "pending")
+      doAssert stalled.index == 1 and stalled.sending == nil
+    let c = Wire(readIntoProc: receive, writevBorrowedProc: waitForWrite,
+                 queue: @["first", "future", "other", "value", "middle", "last"])
+    let done = handleHttp1Connection(c, cfg, custom)
+    for label in c.queue: c.finish(label)
+    doAssert done.finished and not done.hasError
+    doAssert future.read().body == "future" and copy.body == "value"
+  setLocalFutureDefault(previous)
+  echo "PASS: simultaneous pending writes preserve headers, payloads and shared copies"
+
+block testRetainedNextAndReplacements:
+  var order: string
+  var saved: HttpHandler
+  let outer: Middleware = proc(req: HttpRequest, next: HttpHandler):
+      CpsFuture[HttpResponseBuilder] =
+    if saved == nil: saved = next
+    next(req)
+  let original: Middleware = proc(req: HttpRequest, next: HttpHandler):
+      CpsFuture[HttpResponseBuilder] =
+    order.add 'a'
+    next(req)
+  let changed: Middleware = proc(req: HttpRequest, next: HttpHandler):
+      CpsFuture[HttpResponseBuilder] =
+    order.add 'b'
+    next(req)
+  let routes = routerObj:
+    use outer
+    use original
+    get "/find":
+      respond 200, header("X-Ref") & queryParams["q"].toString()
+
+  let app = routes.toHandler()
+  let plain = newOwnedRequest("GET", "/find", @[("X-Ref", "one")])
+  let query = newOwnedRequest("GET", "/find?q=x%20y", @[("X-Ref", "two")])
+  doAssert app(plain).read().body == "one"
+  doAssert app(query).read().body == "twox y"
+  routes.routes[0].compiledMiddlewares[1] = changed
+  doAssert app(plain).read().body == "one"
+  routes.routes[0].handler = proc(req: HttpRequest, pp, qp: RouteParams):
+      CpsFuture[HttpResponseBuilder] =
+    completedFuture(newResponse(203, "replacement"))
+  doAssert app(plain).read().body == "replacement"
+  # The saved invocation uses the original (empty) parameter bindings.
+  doAssert saved(query).read().body == "two" and order == "aabba"
+  saved = nil
+  echo "PASS: saved next handlers and replacement middleware keep their bindings"
+
+when declared(releaseWritten):
+  block testRetainedReply:
+    # The HTTP writer can return before the callback that published the
+    # response. An escaped future and any copies must keep their bytes.
+    for size in [1, 257, 2049, 7055, 8000, 9000]:
+      let expected = repeat("q", size)
+      var source = newLocalCpsFuture[HttpResponseBuilder]()
+      var body = newResponse(200)
+      body.copyBody(view(expected))
+      source.complete(move(body))
+      var driver = source
+      driver.releaseWritten()
+      for n in [size, size div 2 + 1, size * 2]:
+        var other = newResponse(200)
+        let replacement = repeat("r", n)
+        other.copyBody(view(replacement))
+        doAssert other.body == replacement
+        doAssert source.read().body == expected
+        other.recycleBody()
+      let returned = source.read()
+      source.releaseWritten()
+      let replacement = repeat("s", size)
+      var next = newResponse(201)
+      next.copyBody(view(replacement))
+      doAssert returned.body == expected
+      doAssert next.body == replacement
+    # A pooled owner may still refer to a literal. Its next use must
+    # not write to the constant, even at exactly the same length.
+    const original = "retained literal"
+    var owned = newResponse(200, original)
+    owned.recycleBody()
+    let fresh = repeat("t", original.len)
+    var later = newResponse(200)
+    later.copyBody(view(fresh))
+    doAssert later.body == fresh and original == "retained literal"
+    echo "PASS: A completed HTTP write leaves retained response bytes unchanged"
+
+
+block testOwnedSlices:
+  var saved: seq[HttpResponseBuilder]
+  var expected: seq[string]
+  for size in [0, 1, 2, 31, 255, 2047, 2048, 2049, 17, 8191, 8192, 8193, 79, 16384]:
+    let data = repeat("a\0", size div 2 + 1)[0 ..< size]
+    var reply = newResponse(200)
+    reply.copyBody(view(data))
+    doAssert reply.body == data
+    saved.add reply
+    expected.add data
+    reply.copyBody(reply.body[size div 2 .. ^1])
+    doAssert reply.body == data[size div 2 .. ^1]
+    when declared(recycleBody):
+      reply.recycleBody()
+  for i, reply in saved: doAssert reply.body == expected[i]
+  echo "PASS: borrowed slices become independent before reuse"
+
+block testStatusMiddleware:
+  let collector = newMetricsCollector(@[1.0, 5.0])
+  let observe = metricsMiddleware(collector)
+  var req = newOwnedRequest("GET", "/notes/3?body=text")
+  req.context = newTable[string, string]()
+  let err = newException(ValueError, "failed")
+  var source: CpsFuture[HttpResponseBuilder]
+  proc handle(r: HttpRequest): CpsFuture[HttpResponseBuilder] = source
+
+  for immediate in [true, false]:
+    for outcome in ["success", "failure", "cancel"]:
+      req.context["route_pattern"] = "/notes/" & "{id}"
+      source = newCpsFuture[HttpResponseBuilder]()
+      proc finish() =
+        case outcome
+        of "failure": source.fail(err)
+        of "cancel": source.cancel()
+        else: source.complete(newResponse(203, "done", @[("X-State", "ready")]))
+      if immediate: finish()
+      let observed = observe(req, handle)
+      doAssert observed.finished == immediate
+      req.context["route_pattern"] = "changed"
+      if not immediate: finish()
+      if outcome == "success":
+        var copy = observed.read()
+        copy.headers[0][1].add "!"
+        doAssert copy.body == "done" and source.read().headers[0][1] == "ready"
+      else:
+        doAssert observed.hasError and observed.getError() == source.getError()
+
+  req.context.clear()
+  source = newCpsFuture[HttpResponseBuilder]()
+  let stopped = observe(req, handle)
+  stopped.cancel()
+  doAssert stopped.isCancelled and not source.finished
+  source.complete(newResponse(204))
+  let text = collector.renderPrometheus()
+  for (pattern, status, count) in [("/notes/{id}", 203, 2), ("/notes/{id}", 500, 4),
+                                   ("/notes/3", 204, 1)]:
+    let sample = "http_requests_total{method=\"GET\",path=\"" & pattern &
+      "\",status=\"" & $status & "\"} " & $count & "\n"
+    doAssert sample in text
+  doAssert "changed" notin text and "?body=text" notin text
+  doAssert collector.metricsHandler()(req).read().body == text
+  echo "PASS: middleware observes a downstream result once with the original route"
+
+block testHooksOnFallback:
+  # A built-in reply can already own headers when a before hook suspends.
+  var first, second: CpsVoidFuture
+  var order: string
+  let plan = routerObj:
+    before:
+      order.add 'a'
+      await first
+      doAssert queryParam("key") == "value"
+    before:
+      order.add 'b'
+      await second
+      if header("Action") == "stop": respond 409, "stopped"
+    after:
+      order.add 'c'
+    notFound:
+      order.add 'n'
+      respond 410, header("X-Ref")
+    get "/known":
+      respond 200, "ok"
+  let handler = plan.toHandler()
+  for ready in [true, false]:
+    for meth in ["OPTIONS", "POST", "GET"]:
+      order.setLen(0)
+      first = newCpsVoidFuture()
+      second = newCpsVoidFuture()
+      if ready:
+        first.complete()
+        second.complete()
+      let path = if meth == "GET": "/other?key=value" else: "/known?key=value"
+      let req = newOwnedRequest(meth, path, @[("X-Ref", "saved")])
+      var value: HttpResponseBuilder
+      let f = pollHttpHandler(handler, req, value)
+      if not ready:
+        doAssert f != nil and not f.finished and order == "a"
+        first.complete()
+        doAssert not f.finished and order == "ab"
+        second.complete()
+      else:
+        when declared(CpsPoll): doAssert f == nil
+      if f != nil: value = f.read()
+      case meth
+      of "GET":
+        doAssert value.statusCode == 410 and value.body == "saved" and order == "abnc"
+      of "OPTIONS":
+        doAssert value.statusCode == 204 and ("Allow", "GET, HEAD") in value.headers
+        doAssert order == "abc"
+      else:
+        doAssert value.statusCode == 405 and ("Allow", "GET, HEAD, OPTIONS") in value.headers
+        doAssert order == "abc"
+
+  let req = newOwnedRequest("GET", "/other?key=value", @[("Action", "stop")])
+  order.setLen(0)
+  doAssert handler(req).read().statusCode == 409 and order == "ab"
+  plan.beforeMiddlewares[1] = proc(r: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+    order.add 'x'
+    next(r)
+  order.setLen(0)
+  doAssert handler(req).read().statusCode == 410 and order == "axnc"
+  echo "PASS: automatic replies survive pending hooks and middleware replacement"
+
+block testAfterHeaderLifetime:
+  var readAgain: proc(): string {.closure.}
+  var gate: CpsVoidFuture
+  let handler = router:
+    after:
+      await gate
+      let code = statusCode
+      doAssert code == 202
+      readAgain = proc(): string = responseHeaders[0][1] & resp.headers[1][1]
+    get "/notes/{id}":
+      respond 202, pathParams["id"], @[("X-Key", header("X-Key").toString()),
+        ("X-Path", req.path.toString())]
+
+  for immediate in [true, false]:
+    gate = newCpsVoidFuture()
+    if immediate: gate.complete()
+    let req = newOwnedRequest("GET", "/notes/test", @[("X-Key", "abc")])
+    let reply = handler(req)
+    if not immediate:
+      doAssert not reply.finished
+      gate.complete()
+    var changed = reply.read()
+    changed.headers[0][1] = "next"
+    let first = readAgain
+    let later = handler(newOwnedRequest("GET", "/notes/2", @[("X-Key", "two")]))
+    doAssert later.read().body == "2"
+    doAssert first() == "abc/notes/test" and readAgain() == "two/notes/2"
+    doAssert reply.read().headers[0][1] == "abc" and reply.read().body == "test"
+    readAgain = nil
+  echo "PASS: a retained after hook keeps its own headers and original response"
+
 echo ""
+block testCapturedInnerMiddleware:
+  var app: HttpHandler
+  var saved: array[3, HttpHandler]
+  var capture = -1
+  var entered: bool
+  var gate: CpsVoidFuture
+  let nested = newOwnedRequest("GET", "/find/nested?q=again")
+  proc outer(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.cps.} =
+    if capture == 0: saved[0] = next
+    return await next(req)
+  proc middle(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.cps.} =
+    if capture == 1: saved[1] = next
+    if not entered:
+      entered = true
+      let level = capture
+      capture = -1
+      let child = await app(nested)
+      capture = level
+      doAssert child.body == "nested/again"
+    return await next(req)
+  proc inner(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.cps.} =
+    if capture == 2: saved[2] = next
+    if gate != nil: await gate
+    return await next(req)
+  app = router:
+    use outer
+    use middle
+    use inner
+    get "/find/{term}":
+      respond 200, pathParams["term"].toString() & "/" & queryParams["q"].toString()
+
+  for i in 0 .. 2:
+    entered = false
+    capture = i
+    let original = newOwnedRequest("GET", "/find/part%20" & $i & "?q=from%20" & $i)
+    let reply = app(original)
+    doAssert entered and reply.read().body == "part " & $i & "/from " & $i
+    capture = -1
+  gate = newCpsVoidFuture()
+  let pending = app(newOwnedRequest("GET", "/find/pending?q=held"))
+  doAssert not pending.finished
+  let complete = gate
+  gate = nil
+  for i in 0 .. 7:
+    let ready = app(newOwnedRequest("GET", "/find/item?q=" & $i))
+    doAssert ready.read().body == "item/" & $i
+  complete.complete()
+  doAssert pending.read().body == "pending/held"
+  for i in 0 .. 2:
+    let a = saved[i](nested)
+    let b = saved[i](nested)
+    doAssert a != nil and b != nil and a != b
+    doAssert a.read().body == "part " & $i & "/from " & $i
+    doAssert b.read().body == a.read().body
+    saved[i] = nil
+  app = nil
+  echo "PASS: saved outer, inner and endpoint handlers keep distinct parameters"
+
+block testCompleteResponseOwnership:
+  var reply = newResponse(202, "saved", @[("X-Key", "initial")])
+  let pending = newCpsFuture[HttpResponseBuilder]()
+  var seen = 0
+  pending.addCallback(proc() = inc seen)
+  pending.complete(reply)
+  reply.headers[0][1] = "changed"
+  doAssert seen == 1 and pending.read().headers == @[("X-Key", "initial")]
+  let other = newCpsFuture[HttpResponseBuilder]()
+  other.cancel()
+  other.complete(reply)
+  doAssert other.isCancelled and reply.headers == @[("X-Key", "changed")]
+  echo "PASS: application response publication preserves aliases and terminal states"
+
+block testSocketExchange:
+  # Enter through a real read watch. The first messages finish inline.
+  # The last one hands both spans to a simulated blocked transport.
+  type CancelSite = enum insideWrite, pendingWrite, insideHandler, pendingHandler, finishNormally
+  proc proceed(req: HttpRequest, next: HttpHandler, gate: CpsVoidFuture):
+      CpsFuture[HttpResponseBuilder] {.cps.} =
+    await gate
+    return await next(req)
+
+  type ReplyKind = enum routeReply, delayedReply, readyFuture
+  proc exercise(site: CancelSite, kind: ReplyKind) =
+    let suspendHandler = kind == delayedReply
+    let listener = tcpListen("127.0.0.1", 0)
+    let accepted = listener.accept()
+    let client = runCps(tcpConnect("127.0.0.1", listener.localPort))
+    let peer = runCps(accepted)
+    let input = newBufferedReader(client.AsyncStream)
+    listener.close()
+    let entered = newCpsVoidFuture()
+    let resume = newCpsVoidFuture()
+    let sending = newCpsVoidFuture()
+    let drained = newCpsVoidFuture()
+    var connection: CpsVoidFuture
+    var hooks, calls, sends: int
+    var head, bodyBytes: pointer
+    var nhead, nbody: int
+    let app = router:
+      before:
+        inc hooks
+        doAssert header("X-Request").len > 0
+      get "/item/{id}":
+        inc calls
+        if calls == 4:
+          if site == insideHandler: connection.cancel()
+          entered.complete()
+        respond 201, pathParams["id"], @[("X-Seq", $calls)]
+    let postpone: Middleware = proc(req: HttpRequest, next: HttpHandler):
+        CpsFuture[HttpResponseBuilder] =
+      inc hooks
+      doAssert req.getHeader("X-Request").len > 0
+      inc calls
+      if calls == 4:
+        entered.complete()
+        return proceed(req, next, resume)
+      next(req)
+    let delayed = router:
+      use postpone
+      get "/item/{id}":
+        respond 201, "copy-" & pathParams["id"].toString(), @[("X-Seq", $calls)]
+    var observedReply: CpsFuture[HttpResponseBuilder]
+    let ordinary: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+      inc hooks
+      inc calls
+      doAssert req.getHeader("X-Request").len == 11 * calls
+      if calls == 4:
+        if site == insideHandler: connection.cancel()
+        entered.complete()
+      let arg = req.path.toString()["/item/".len .. ^1]
+      observedReply = completedFuture(newResponse(201, "copy-" & arg, @[("X-Seq", $calls)]))
+      return observedReply
+    let prefix = if kind == routeReply: "" else: "copy-"
+    let handler =
+      case kind
+      of delayedReply: delayed
+      of readyFuture: ordinary
+      of routeReply: app
+    let cfg = HttpServerConfig(readTimeoutMs: 2000)
+    connection = http1_server.handleHttp1Connection(peer, cfg, handler)
+    doAssert not connection.finished
+    for i in 1 .. 4:
+      let arg = "value-" & $i
+      let wire = "GET /item/" & arg & " HTTP/1.1\r\nHost: test\r\nX-Request: " &
+                 repeat('x', 11 * i) & "\r\n\r\n"
+      if i == 4:
+        peer.writevBorrowedProc = proc(s: AsyncStream, first: pointer, size: int,
+            second: pointer, size2: int): CpsVoidFuture =
+          inc sends
+          head = first
+          bodyBytes = second
+          nhead = size
+          nbody = size2
+          if site == insideWrite: connection.cancel()
+          sending.complete()
+          drained
+      runCps(client.AsyncStream.write(wire))
+      if i < 4:
+        let status = runCps(input.readLine())
+        doAssert status.startsWith("HTTP/1.1 201")
+        var observed = false
+        while true:
+          let line = runCps(input.readLine())
+          if line.len == 0: break
+          if line == "X-Seq: " & $i: observed = true
+        doAssert observed
+        doAssert runCps(input.readExact(prefix.len + arg.len)) == prefix & arg
+        doAssert not connection.finished
+    runCps(entered)
+    doAssert hooks == 4 and calls == 4
+    if suspendHandler:
+      doAssert not sending.finished
+      if site == pendingHandler: connection.cancel()
+      resume.complete()
+    if site in {insideHandler, pendingHandler}:
+      doAssert connection.isCancelled
+      discard getEventLoop().poll()
+      doAssert sends == 0
+    else:
+      runCps(sending)
+      doAssert sends == 1 and not drained.finished
+      if site == pendingWrite: connection.cancel()
+      if site != finishNormally:
+        doAssert connection.isCancelled
+        connection = nil
+      let expected = prefix & "value-4"
+      let expectedHead = "HTTP/1.1 201 Created\r\nX-Seq: 4\r\nContent-Length: " &
+                         $expected.len & "\r\n\r\n"
+      discard getEventLoop().poll()
+      doAssert nhead == expectedHead.len and nbody == expected.len
+      doAssert equalMem(head, unsafeAddr expectedHead[0], nhead)
+      doAssert equalMem(bodyBytes, unsafeAddr expected[0], nbody)
+      drained.complete()
+      if site == finishNormally:
+        doAssert not connection.finished
+        client.closeImmediately()
+        runCps(connection)
+    if kind == readyFuture:
+      # A caller retaining the completed result must still see its bytes.
+      doAssert observedReply.read().body == "copy-value-4"
+    peer.writevBorrowedProc = nil
+    connection = nil
+    if not client.closed: client.closeImmediately()
+    if not peer.closed: peer.closeImmediately()
+    discard getEventLoop().poll()
+    doAssert getEventLoop().userIoHandleCount == 0
+    doAssert getEventLoop().pendingTimerCount() == 0
+  let previous = localFutureDefaultEnabled()
+  for local in [true, false]:
+    setLocalFutureDefault(local)
+    for kind in ReplyKind:
+      for site in CancelSite:
+        if kind == delayedReply and site == insideHandler: continue
+        if kind != delayedReply and site == pendingHandler: continue
+        exercise(site, kind)
+  setLocalFutureDefault(previous)
+  echo "PASS: TCP exchanges hand off pending reads, replies and writes across cancellation"
+
+block testCancelDuringExchange:
+  # Resume a pipelined connection through the first pending write. Cancellation
+  # must stop a second write even when called inside a synchronous handler.
+  proc check(whenCancelled: int) =
+    let stream = AsyncStream()
+    var connection: CpsVoidFuture
+    let write = newCpsVoidFuture()
+    let reply = newCpsFuture[HttpResponseBuilder]()
+    var hits, writes, reads: int
+    const requests = "GET /a HTTP/1.1\r\nHost: test\r\n\r\nGET /b HTTP/1.1\r\nHost: test\r\n\r\n"
+    stream.readIntoProc = proc(s: AsyncStream, dest: pointer, cap: int): int =
+      inc reads
+      if reads == 1:
+        doAssert requests.len <= cap
+        copyMem(dest, requests.cstring, requests.len)
+        return requests.len
+    stream.writevBorrowedProc = proc(s: AsyncStream, head: pointer, size: int,
+        body: pointer, bytes: int): CpsVoidFuture =
+      inc writes
+      if writes == 1: return write
+      return completedVoidFuture()
+    let handler = router:
+      get "/{name}":
+        inc hits
+        if hits == 2:
+          connection.cancel()
+        respond 200, pathParams["name"]
+    let delayed: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+      inc hits
+      if hits == 2: return reply
+      completedFuture(newResponse(200, "first"))
+    let chosen = if whenCancelled == 2: delayed else: handler
+    connection = http1_server.handleHttp1Connection(stream, HttpServerConfig(), chosen)
+    doAssert not connection.finished and hits == 1 and writes == 1
+    if whenCancelled == 0: connection.cancel()
+    write.complete()
+    if whenCancelled == 2:
+      doAssert not connection.finished and hits == 2
+      connection.cancel()
+      reply.complete(newResponse(200, "second"))
+    doAssert connection.isCancelled and writes == 1 and reads == 1
+    doAssert hits == (if whenCancelled == 0: 1 else: 2)
+    stream.readIntoProc = nil
+    stream.writevBorrowedProc = nil
+    connection = nil
+  for stage in 0 .. 2: check(stage)
+  echo "PASS: a cancelled pipelined connection stops at its current operation"
+
+block testRepeatedRequestLayouts:
+  # Drive the public connection API. Chunks can contain multiple requests,
+  # a partial message, or a changing mix of both on the same connection.
+  type Session = ref object of AsyncStream
+    chunks: seq[string]
+    next: int
+    wire: string
+
+  proc receive(s: AsyncStream, dest: pointer, size: int): int =
+    let session = Session(s)
+    if session.next == session.chunks.len: return 0
+    let chunk {.cursor.} = session.chunks[session.next]
+    doAssert chunk.len > 0 and chunk.len <= size
+    copyMem(dest, unsafeAddr chunk[0], chunk.len)
+    inc session.next
+    chunk.len
+
+  proc transmit(s: AsyncStream, bytes: string): CpsVoidFuture =
+    Session(s).wire.add(bytes)
+    completedVoidFuture()
+
+  proc exchange(chunks: seq[string], app: HttpHandler): string =
+    let s = Session(chunks: chunks, readIntoProc: receive, writeProc: transmit)
+    let cfg = HttpServerConfig(initialReadBufferBytes: 4096,
+      maxHeaderCount: 6, maxRequestBodySize: 64)
+    runCps(http1_server.handleHttp1Connection(s, cfg, app, "peer"))
+    doAssert s.closed
+    s.wire
+
+  const base = "POST /save/a HTTP/1.1\r\nHost: abc\r\nX-Key: key\r\n" &
+    "Content-Length: 2\r\nConnection: keep-alive\r\n\r\n12"
+  const head = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"
+  const reply = head & "aabckey12"
+  let echoFields = router:
+    post "/save/{id}":
+      doAssert req.remoteAddr == "peer"
+      respond 200, pathParams["id"].toString() & header("host").toString() &
+        header("X-Key").toString() & body().toString()
+
+  let fresh = base.replace("/a ", "/b ").replace("abc", "def").replace("key", "ghi").replace("12", "34")
+  let expected = reply & reply & head & "bdefghi34"
+  doAssert exchange(@[base & base & fresh], echoFields) == expected
+  doAssert exchange(@[base, base, fresh], echoFields) == expected
+  doAssert exchange(@[base, base, fresh[0 .. ^4], fresh[^3 .. ^1]], echoFields) == expected
+  doAssert exchange(@[base, base, fresh[0 .. ^2], fresh[^1 .. ^1]], echoFields) == expected
+  let longer = base.replace("Length: 2", "Length: 3") & "3"
+  doAssert exchange(@[base & base & longer & fresh], echoFields) ==
+    reply & reply & head.replace(": 9", ": 10") & "aabckey123" & head & "bdefghi34"
+  let legal = base.replace("key", "k\ty")
+  doAssert exchange(@[base, base, legal], echoFields) == reply & reply & head & "aabck\ty12"
+  for bad in [base.replace("/a ", "/\x01 "), base.replace("abc", "   "),
+      base.replace("key", "k\ry"), base.replace("key", "k\x7fy"),
+      base.replace("X-Key:", "X-Key "), base.replace("Length: 2", "Length: X"),
+      base.replace("keep-alive", "keep\x00alive"), base.replace("Host:", "H0st:")]:
+    doAssert bad.len == base.len
+    let wire = exchange(@[base & base & bad & fresh], echoFields)
+    doAssert wire.startsWith(reply & reply & "HTTP/1.1 400 ")
+    doAssert not wire.contains("bdefghi34")
+  let closing = base.replace("keep-alive", "close     ")
+  doAssert exchange(@[base & base & closing & fresh], echoFields) ==
+    reply & reply & reply.replace("Content-Length", "Connection: close\r\nContent-Length")
+
+  let varying: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    case req.path.toString()
+    of "/save/c": return completedFuture(newResponse(204, "abc"))
+    of "/save/d": return completedFuture(newResponse(201, "def"))
+    of "/save/h": return completedFuture(newResponse(200, "xyz", @[("X-Tag", "1")]))
+    else: return completedFuture(newResponse(200, req.getHeader("X-Key")))
+  let fields = base.replace("/a ", "/h ")
+  let created = base.replace("/a ", "/d ")
+  let empty = base.replace("/a ", "/c ")
+  let old = base.replace("1.1", "1.0")
+  let metadata = base.replace("POST", "HEAD")
+  const three = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"
+  doAssert exchange(@[base & metadata & fresh & fields & base & empty & empty &
+      created & old & base], varying) ==
+    three & "key" & three & three & "ghi" &
+    "HTTP/1.1 200 OK\r\nX-Tag: 1\r\nContent-Length: 3\r\n\r\nxyz" & three & "key" &
+    "HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n" &
+    "HTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\ndef" &
+    "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nkey" &
+    three & "key"
+  echo "PASS: repeated frames revalidate fields, body boundaries and response metadata"
+
+block testCanonicalDispatchOrder:
+  var calls: string
+  let gate = newCpsVoidFuture()
+  let app = router:
+    get "/x/{id:int}":
+      calls.add "i"
+      await gate
+      pass()
+    get "/x/42":
+      calls.add "l"
+      respond 200, "literal"
+    get "/x/{other}":
+      calls.add "o"
+      respond 200, pathParams["other"]
+    get "/x/late": respond 201, "late"
+    get "/y/{name?}": respond 202, "optional"
+    get "/y": respond 203, "shadowed"
+
+  let pending = app(newOwnedRequest("GET", "/x/42"))
+  doAssert not pending.finished and calls == "i"
+  gate.complete()
+  doAssert pending.read().body == "literal" and calls == "il"
+  doAssert app(newOwnedRequest("GET", "/x/late")).read().statusCode == 200
+  doAssert app(newOwnedRequest("GET", "/x/a%2Fb")).read().body == "a/b"
+  doAssert app(newOwnedRequest("GET", "/x/a+b?q=2")).read().body == "a b"
+  doAssert app(newOwnedRequest("GET", "/y")).read().statusCode == 202
+  doAssert app(newOwnedRequest("GET", "/x/42?ignored")).read().body == "literal"
+  doAssert app(newOwnedRequest("GET", "/x/42/")).read().body == "literal"
+  doAssert app(newOwnedRequest("POST", "/x/42")).read().statusCode == 405
+  echo "PASS: direct paths preserve declaration order, delayed pass and decoding"
+
+block testConnectionHandler:
+  var order: string
+  var gate = newCpsVoidFuture()
+  let nested = router:
+    get "/side": respond 200, "side"
+  let routes = routerObj:
+    post "/edit/{id}":
+      order.add 'p'
+      let side = nested(newOwnedRequest("GET", "/side"))
+      doAssert side != nil and side.read().body == "side"
+      respond 201, pathParams["id"]
+    put "/edit/{id}":
+      order.add 'u'
+      await gate
+      respond 202, pathParams["id"]
+  let original = routes.toHandler()
+  var connection = connectionHandler(original)
+  var payload: HttpResponseBuilder
+  var pending: CpsFuture[HttpResponseBuilder]
+  proc request(id: string): HttpRequest =
+    newOwnedRequest("POST", "/edit/" & id, @[("X-HTTP-Method-Override", "PUT")])
+  let a = request("first")
+  startHttpHandler(connection, a, payload, pending)
+  if pending != nil:
+    payload = pending.read()
+    pending = nil
+  doAssert payload.statusCode == 201 and payload.body == "first" and order == "p"
+  routes.methodOverrideEnabled = true
+  let b = request("second")
+  startHttpHandler(connection, b, payload, pending)
+  doAssert pending != nil and not pending.finished and order == "pu"
+  routes.methodOverrideEnabled = false
+  let independent = original(a)
+  doAssert independent != nil and independent.read().body == "first" and order == "pup"
+  gate.complete()
+  doAssert pending.read().statusCode == 202 and pending.read().body == "second"
+  pending = nil
+  routes.routes[0].segments[0].value[0] = 'a'
+  startHttpHandler(connection, a, payload, pending)
+  if pending != nil: payload = pending.read()
+  doAssert payload.statusCode == 405 and order == "pup"
+  var foreignCalls = 0
+  let custom: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    inc foreignCalls
+    return completedFuture(newResponse(204, ""))
+  var plain = connectionHandler(custom)
+  doAssert foreignCalls == 0
+  for i in 1 .. 2:
+    pending = nil
+    startHttpHandler(plain, a, payload, pending)
+    doAssert pending != nil and pending.read().statusCode == 204 and foreignCalls == i
+  echo "PASS: connection handlers retain routing settings, nested calls and public futures"
+
+block testCapturedDispatch:
+  # Two instances of one router have distinct captured state. Suspend
+  # before passing to the captured handler. Calls through the general
+  # scan and the generated selector must refer to the same instance.
+  let gate = newCpsVoidFuture()
+  proc make(prefix: string): HttpHandler =
+    var count = 0
+    result = router:
+      get "/read/hold":
+        await gate
+        pass()
+      get "/read/{key}":
+        inc count
+        let key = pathParams["key"].toString()
+        if key == "err": raise newException(ValueError, prefix & $count)
+        respond 200, prefix & $count & key, @[("X-Key", header("X-Key").toString())]
+      onError:
+        respond 409, errorMessage()
+
+  let a = make("A")
+  let b = make("B")
+  let req = newOwnedRequest("GET", "/read/hold", @[("X-Key", "old")])
+  var response: HttpResponseBuilder
+  var pending: CpsFuture[HttpResponseBuilder]
+  startHttpHandler(a, req, response, pending)
+  doAssert pending != nil and not pending.finished
+  let next = newOwnedRequest("GET", "/read/y", @[("X-Key", "new")])
+  var ready: CpsFuture[HttpResponseBuilder]
+  startHttpHandler(b, next, response, ready)
+  when declared(CpsPoll):
+    doAssert ready == nil
+  else:
+    if ready != nil: response = ready.read()
+  doAssert response.body == "B1y" and response.headers == @[("X-Key", "new")]
+  let err = a(newOwnedRequest("GET", "/read/err")).read()
+  doAssert err.statusCode == 409 and err.body == "A1"
+  doAssert a(newOwnedRequest("GET", "/read/z?q")).read().body == "A2z"
+  gate.complete()
+  doAssert pending.read().body == "A3hold"
+  doAssert pending.read().headers == @[("X-Key", "old")]
+  doAssert b(req).read().body == "B2hold"
+  echo "PASS: generated dispatch preserves distinct closures across suspension and failure"
+
 echo "All HTTP DSL tests passed!"

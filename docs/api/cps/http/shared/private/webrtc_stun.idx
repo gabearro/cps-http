@@ -1,0 +1,10 @@
+nimTitle	webrtc_stun	cps/http/shared/private/webrtc_stun.html	module cps/http/shared/private/webrtc_stun		0
+nim	StunRequest	cps/http/shared/private/webrtc_stun.html#StunRequest	const StunRequest		7
+nim	StunSuccess	cps/http/shared/private/webrtc_stun.html#StunSuccess	const StunSuccess		8
+nim	StunError	cps/http/shared/private/webrtc_stun.html#StunError	const StunError		9
+nim	StunMessage	cps/http/shared/private/webrtc_stun.html#StunMessage	object StunMessage		22
+nim	stunTransaction	cps/http/shared/private/webrtc_stun.html#stunTransaction	proc stunTransaction(): string		32
+nim	bindingRequest	cps/http/shared/private/webrtc_stun.html#bindingRequest,string,string,string,uint32,uint64	proc bindingRequest(transaction: string; username = ""; password = "";\n               priority = 0'u32; controlling = false; tiebreaker = 0'u64;\n               nominate = false): string		84
+nim	bindingResponse	cps/http/shared/private/webrtc_stun.html#bindingResponse,string,string,int,string	proc bindingResponse(transaction, ip: string; port: int; password = ""): string		97
+nim	roleConflict	cps/http/shared/private/webrtc_stun.html#roleConflict,string,string	proc roleConflict(transaction, password: string): string		109
+nim	decodeStun	cps/http/shared/private/webrtc_stun.html#decodeStun,string,string	proc decodeStun(data: string; password = ""): StunMessage		115

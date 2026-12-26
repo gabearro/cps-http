@@ -121,16 +121,19 @@ proc newQpackDecoder*(maxTableCapacity: int = 4096, blockedStreamsLimit: int = 1
     requiredInsertCount: 0'u64
   )
 
-proc fieldSizeBytes(f: QpackHeaderField): int {.inline.} =
-  f.name.len + f.value.len + 32
-
-proc dynamicTableBytes(table: seq[QpackHeaderField]): int =
-  for f in table:
-    result += fieldSizeBytes(f)
+proc remainingCapacity(room: int, field: QpackHeaderField): int {.inline.} =
+  # Check the entry overhead and name before subtracting the value length.
+  if room < 32 or field.name.len > room - 32: return -1
+  room - 32 - field.name.len - field.value.len
 
 proc trimDynamicTable(table: var seq[QpackHeaderField], maxTableCapacity: int) =
-  while table.len > 0 and dynamicTableBytes(table) > maxTableCapacity:
-    table.setLen(table.len - 1)
+  # Entries are newest first. Retain the longest prefix that fits.
+  var room = maxTableCapacity
+  for i in 0 ..< table.len:
+    room = remainingCapacity(room, table[i])
+    if room < 0:
+      table.setLen(i)
+      break
 
 proc findStaticIndex(field: QpackHeaderField): int =
   for i in 0 ..< QpackStaticTable.len:
@@ -147,12 +150,15 @@ proc findDynamicIndex(table: seq[QpackHeaderField], field: QpackHeaderField): in
   -1
 
 proc addDynamic(table: var seq[QpackHeaderField], field: QpackHeaderField, maxTableCapacity: int): bool =
-  table.insert(field, 0)
-  trimDynamicTable(table, maxTableCapacity)
-  for f in table:
-    if f == field:
-      return true
-  false
+  let room = remainingCapacity(maxTableCapacity, field)
+  if room < 0:
+    table.setLen(0)
+    return false
+  # A duplicate may be read from the suffix about to be evicted.
+  var incoming = field
+  trimDynamicTable(table, room)
+  table.insert(move(incoming), 0)
+  true
 
 proc appendString(dst: var seq[byte], s: string) =
   dst.appendQuicVarInt(uint64(s.len))

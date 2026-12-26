@@ -1,0 +1,10 @@
+nimTitle	webrtc_ice	cps/http/shared/private/webrtc_ice.html	module cps/http/shared/private/webrtc_ice		0
+nim	IceCandidate	cps/http/shared/private/webrtc_ice.html#IceCandidate	object IceCandidate		18
+nim	IceAgent	cps/http/shared/private/webrtc_ice.html#IceAgent	type IceAgent		47
+nim	publicIceAddress	cps/http/shared/private/webrtc_ice.html#publicIceAddress,string	proc publicIceAddress(ip: string): bool		96
+nim	parseIceCandidate	cps/http/shared/private/webrtc_ice.html#parseIceCandidate,string	proc parseIceCandidate(line: string): IceCandidate		118
+nim	newIceAgent	cps/http/shared/private/webrtc_ice.html#newIceAgent,bool,seq[string],string	proc newIceAgent(controlling: bool; iceServers: seq[string]; bindIp: string;\n            publicOnly = false): IceAgent		155
+nim	close	cps/http/shared/private/webrtc_ice.html#close,IceAgent	proc close(a: IceAgent)		193
+nim	sendPacket	cps/http/shared/private/webrtc_ice.html#sendPacket,IceAgent,string	proc sendPacket(a: IceAgent; data: string): bool		211
+nim	gather	cps/http/shared/private/webrtc_ice.html#gather,IceAgent	proc gather(a: IceAgent): CpsFuture[seq[string]]		511
+nim	connect	cps/http/shared/private/webrtc_ice.html#connect,IceAgent,string,string,seq[string]	proc connect(a: IceAgent; remoteUfrag, remotePassword: string;\n        remoteCandidates: seq[string]): CpsVoidFuture		550

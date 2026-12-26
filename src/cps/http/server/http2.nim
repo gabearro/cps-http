@@ -197,22 +197,30 @@ proc failPendingOutbound(conn: Http2ServerConnection, err: ref CatchableError) =
     if not pending.completion.finished:
       pending.completion.fail(err)
 
-proc failWriterCompletions(conn: Http2ServerConnection,
-                           err: ref CatchableError) =
-  for fut in conn.writerCompletions:
-    if not fut.finished:
-      fut.fail(err)
-  conn.writerCompletions.setLen(0)
+proc settleWriterCompletions(conn: sink Http2ServerConnection,
+                             err: ref CatchableError = nil) =
+  # A completion can synchronously close the connection. Detach the
+  # whole settled batch before callbacks can fail other pending writes.
+  # All entries in this batch share the same transport result.
+  var batch = move(conn.writerCompletions)
   conn.writerPayload.setLen(0)
-
-proc completeWriterCompletions(conn: Http2ServerConnection) =
-  for fut in conn.writerCompletions:
+  for fut in batch:
     if not fut.finished:
-      fut.complete()
-  conn.writerCompletions.setLen(0)
-  conn.writerPayload.setLen(0)
+      if err == nil: fut.complete()
+      else: fut.fail(err)
+  # Reuse the original allocation unless another batch has taken over.
+  if batch.len > 0 and conn.writerCompletions.len == 0:
+    batch.setLen(0)
+    conn.writerCompletions = move(batch)
 
 proc pumpWriter(conn: Http2ServerConnection)
+
+proc failWriter(conn: Http2ServerConnection, err: ref CatchableError) =
+  conn.writerError = err
+  conn.running = false
+  conn.settleWriterCompletions(err)
+  conn.failPendingOutbound(err)
+  conn.writerRunning = false
 
 proc finishWriterWrite(conn: Http2ServerConnection) =
   let writeFut = conn.writerWrite
@@ -220,14 +228,9 @@ proc finishWriterWrite(conn: Http2ServerConnection) =
   if writeFut.isNil:
     return
   if writeFut.hasError:
-    let err = writeFut.getError()
-    conn.writerError = err
-    conn.running = false
-    conn.failWriterCompletions(err)
-    conn.failPendingOutbound(err)
-    conn.writerRunning = false
+    conn.failWriter(writeFut.getError())
     return
-  conn.completeWriterCompletions()
+  conn.settleWriterCompletions()
   conn.pumpWriter()
 
 proc pumpWriter(conn: Http2ServerConnection) =
@@ -256,17 +259,17 @@ proc pumpWriter(conn: Http2ServerConnection) =
         conn.writerPayload.appendSerializedFrame(pending.frame)
       conn.writerCompletions.add(move(pending.completion))
 
-    let writeFut = conn.stream.write(conn.writerPayload)
+    var writeFut: CpsVoidFuture
+    try:
+      writeFut = conn.stream.write(conn.writerPayload)
+    except CatchableError as err:
+      conn.failWriter(err)
+      return
     if writeFut.finished:
       if writeFut.hasError:
-        let err = writeFut.getError()
-        conn.writerError = err
-        conn.running = false
-        conn.failWriterCompletions(err)
-        conn.failPendingOutbound(err)
-        conn.writerRunning = false
+        conn.failWriter(writeFut.getError())
         return
-      conn.completeWriterCompletions()
+      conn.settleWriterCompletions()
       continue
 
     conn.writerWrite = writeFut
@@ -1784,7 +1787,7 @@ proc handleHttp2Connection*(stream: AsyncStream, config: HttpServerConfig,
   conn.writerWrite = nil
   if not pendingWrite.isNil and not pendingWrite.finished:
     pendingWrite.cancel()
-  conn.failWriterCompletions(connErr)
+  conn.settleWriterCompletions(connErr)
   conn.failPendingOutbound(connErr)
   conn.writerRunning = false
 

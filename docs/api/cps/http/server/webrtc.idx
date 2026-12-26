@@ -1,0 +1,4 @@
+nimTitle	webrtc	cps/http/server/webrtc.html	module cps/http/server/webrtc		0
+nim	WebRtcHttpAnswer	cps/http/server/webrtc.html#WebRtcHttpAnswer	object WebRtcHttpAnswer		12
+nim	acceptWebRtcOffer	cps/http/server/webrtc.html#acceptWebRtcOffer,string,seq[string],string,WebRtcCandidateFilter,int	proc acceptWebRtcOffer(offerSdp: string; iceServers: seq[string] = @[]; bindIp = "";\n                  publicOnly = false;\n                  candidateFilter: WebRtcCandidateFilter = nil;\n                  timeoutMs = 60000): WebRtcStream		18
+nim	answerWebRtcRequest	cps/http/server/webrtc.html#answerWebRtcRequest,HttpRequest,seq[string],string,WebRtcCandidateFilter,int	proc answerWebRtcRequest(req: HttpRequest; iceServers: seq[string] = @[];\n                    bindIp = ""; publicOnly = true;\n                    candidateFilter: WebRtcCandidateFilter = nil;\n                    timeoutMs = 30000): CpsFuture[WebRtcHttpAnswer]		59

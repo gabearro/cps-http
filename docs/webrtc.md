@@ -27,17 +27,21 @@ import cps/http/server/webrtc as receiver
 
 proc localExample(): CpsVoidFuture {.cps.} =
   let client = caller.newWebRtcClient(bindIp = "127.0.0.1")
-  defer: client.close()
-  let offer = await client.localDescription()
-  let server = receiver.acceptWebRtcOffer(offer, bindIp = "127.0.0.1")
-  defer: server.close()
-  let answer = await server.localDescription()
-  client.setRemoteDescription(answer)
-  await client.waitOpen()
-  await server.waitOpen()
-  await client.write("x")
-  let value = await server.read(1)
-  doAssert value == "x"
+  try:
+    let offer = await client.localDescription()
+    let server = receiver.acceptWebRtcOffer(offer, bindIp = "127.0.0.1")
+    try:
+      let answer = await server.localDescription()
+      client.setRemoteDescription(answer)
+      await client.waitOpen()
+      await server.waitOpen()
+      await client.write("x")
+      let value = await server.read(1)
+      doAssert value == "x"
+    finally:
+      server.close()
+  finally:
+    client.close()
 
 let done = localExample()
 runCps(done)
@@ -59,13 +63,14 @@ import cps/http/client/webrtc as caller
 import cps/http/server/[types, server, webrtc]
 
 proc echoOne(peer: WebRtcStream): CpsVoidFuture {.cps.} =
-  defer: peer.close()
   try:
     await peer.waitOpen()
     let message = await withTimeout(peer.read(1), 5000)
     if message.len == 1: await peer.write(message)
   except AsyncIoError:
     discard
+  finally:
+    peer.close()
 
 proc handler(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.cps.} =
   if req.path != "/webrtc": return newResponse(404)
@@ -80,15 +85,18 @@ proc localHttpExample(): CpsVoidFuture {.cps.} =
                               maxRequestBodySize = MaxWebRtcSdpBytes)
   service.bindAndListen()
   let running = service.start()
-  defer: service.stop()
-  let socket = await tcpConnect("127.0.0.1", service.getPort())
-  let peer = await socket.connectWebRtc("127.0.0.1", service.getPort(),
-    bindIp = "127.0.0.1", publicOnly = false)
-  defer: peer.close()
-  await peer.write("x")
-  let reply = await withTimeout(peer.read(1), 5000)
-  doAssert reply == "x"
-  service.stop()
+  try:
+    let socket = await tcpConnect("127.0.0.1", service.getPort())
+    let peer = await socket.connectWebRtc("127.0.0.1", service.getPort(),
+      bindIp = "127.0.0.1", publicOnly = false)
+    try:
+      await peer.write("x")
+      let reply = await withTimeout(peer.read(1), 5000)
+      doAssert reply == "x"
+    finally:
+      peer.close()
+  finally:
+    service.stop()
   await running
 
 let done = localHttpExample()

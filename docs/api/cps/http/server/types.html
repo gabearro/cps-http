@@ -52,13 +52,18 @@
     </div>
     <ul class="simple simple-toc" id="toc-list">
   <li>
+  <a class="reference reference-toplevel" href="#6" id="56">Imports</a>
+</li>
+<li>
   <details open>
     <summary><a class="reference reference-toplevel" href="#7" id="57">Types</a></summary>
     <ul class="simple simple-toc-section">
       <li><a class="reference" href="#ByteView" title="ByteView = object
   data*: ptr UncheckedArray[char]
   len*: int">ByteView</a></li>
-<li><a class="reference" href="#HttpHandler" title="HttpHandler = proc (req: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.}">HttpHandler</a></li>
+<li><a class="reference" href="#Http1LineLengths" title="Http1LineLengths = array[7, uint8]">Http1LineLengths</a></li>
+<li><a class="reference" href="#HttpHandler" title="HttpHandler {.cpsAwaitVia: callThrough.} = proc (req: HttpRequest): CpsFuture[
+    HttpResponseBuilder] {.closure.}">HttpHandler</a></li>
 <li><a class="reference" href="#HttpHeadersView" title="HttpHeadersView = object
   case
   of hhsRawHttp1:
@@ -189,12 +194,20 @@
   <li><a class="reference" href="#cmpIgnoreCase%2CByteView%2Cstring" title="cmpIgnoreCase(a: ByteView; b: string): int">cmpIgnoreCase(a: ByteView; b: string): int</a></li>
 
 </ul>
+<ul class="simple nested-toc-section">complete
+  <li><a class="reference" href="#complete%2CCpsFuture%5BHttpResponseBuilder%5D%2CsinkHttpResponseBuilder" title="complete(fut: CpsFuture[HttpResponseBuilder]; val: sink HttpResponseBuilder)">complete(fut: CpsFuture[HttpResponseBuilder]; val: sink HttpResponseBuilder)</a></li>
+
+</ul>
 <ul class="simple nested-toc-section">contains
   <li><a class="reference" href="#contains%2CByteView%2Cstring" title="contains(v: ByteView; needle: string): bool">contains(v: ByteView; needle: string): bool</a></li>
 
 </ul>
 <ul class="simple nested-toc-section">continueResponse
   <li><a class="reference" href="#continueResponse" title="continueResponse(): HttpResponseBuilder">continueResponse(): HttpResponseBuilder</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">copyBody
+  <li><a class="reference" href="#copyBody%2CHttpResponseBuilder%2CByteView" title="copyBody(resp: var HttpResponseBuilder; body: ByteView)">copyBody(resp: var HttpResponseBuilder; body: ByteView)</a></li>
 
 </ul>
 <ul class="simple nested-toc-section">ensureContext
@@ -213,7 +226,8 @@
 
 </ul>
 <ul class="simple nested-toc-section">getHeader
-  <li><a class="reference" href="#getHeader%2CHttpRequest%2Cstring" title="getHeader(req: HttpRequest; name: string): ByteView">getHeader(req: HttpRequest; name: string): ByteView</a></li>
+  <li><a class="reference" href="#getHeader%2CHttpRequest%2Cstatic%5Bstring%5D" title="getHeader(req: HttpRequest; name: static[string]): ByteView">getHeader(req: HttpRequest; name: static[string]): ByteView</a></li>
+<li><a class="reference" href="#getHeader%2CHttpRequest%2Cstring" title="getHeader(req: HttpRequest; name: string): ByteView">getHeader(req: HttpRequest; name: string): ByteView</a></li>
 
 </ul>
 <ul class="simple nested-toc-section">getPort
@@ -230,6 +244,18 @@
 </ul>
 <ul class="simple nested-toc-section">hash
   <li><a class="reference" href="#hash%2CByteView" title="hash(v: ByteView): Hash">hash(v: ByteView): Hash</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">hasReplyInput
+  <li><a class="reference" href="#hasReplyInput%2CHttpRequest" title="hasReplyInput(req: HttpRequest): bool">hasReplyInput(req: HttpRequest): bool</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">http1FieldNameLength
+  <li><a class="reference" href="#http1FieldNameLength%2CByteView" title="http1FieldNameLength(line: ByteView): int">http1FieldNameLength(line: ByteView): int</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">inReplyInput
+  <li><a class="reference" href="#inReplyInput%2CHttpRequest%2CByteView" title="inReplyInput(req: HttpRequest; body: ByteView): bool">inReplyInput(req: HttpRequest; body: ByteView): bool</a></li>
 
 </ul>
 <ul class="simple nested-toc-section">isTrustedProxyAddress
@@ -311,12 +337,19 @@
 
 </ul>
 <ul class="simple nested-toc-section">newResponse
-  <li><a class="reference" href="#newResponse%2Cint%2CByteView%2Cseq%5B%5D" title="newResponse(statusCode: int; body: ByteView;
-            headers: seq[(string, string)] = @[]): HttpResponseBuilder">newResponse(statusCode: int; body: ByteView;
-            headers: seq[(string, string)] = @[]): HttpResponseBuilder</a></li>
-<li><a class="reference" href="#newResponse%2Cint%2Csinkstring%2Cseq%5B%5D" title="newResponse(statusCode: int; body: sink string = &quot;&quot;;
-            headers: seq[(string, string)] = @[]): HttpResponseBuilder">newResponse(statusCode: int; body: sink string = &quot;&quot;;
-            headers: seq[(string, string)] = @[]): HttpResponseBuilder</a></li>
+  <li><a class="reference" href="#newResponse%2CHttpRequest%2Cint%2CByteView" title="newResponse(req: HttpRequest; statusCode: int; body: ByteView): HttpResponseBuilder">newResponse(req: HttpRequest; statusCode: int; body: ByteView): HttpResponseBuilder</a></li>
+<li><a class="reference" href="#newResponse%2Cint%2CByteView%2Csinkseq%5B%5D" title="newResponse(statusCode: int; body: ByteView;
+            headers: sink seq[(string, string)] = @[]): HttpResponseBuilder">newResponse(statusCode: int; body: ByteView;
+            headers: sink seq[(string, string)] = @[]): HttpResponseBuilder</a></li>
+<li><a class="reference" href="#newResponse%2Cint%2Csinkstring%2Csinkseq%5B%5D" title="newResponse(statusCode: int; body: sink string = &quot;&quot;;
+            headers: sink seq[(string, string)] = @[]): HttpResponseBuilder">newResponse(statusCode: int; body: sink string = &quot;&quot;;
+            headers: sink seq[(string, string)] = @[]): HttpResponseBuilder</a></li>
+<li><a class="reference" href="#newResponse%2Cint%2CByteView%2CH" title="newResponse[H: seq[(string, string)]](statusCode: int; body: ByteView;
+                                      headers: H): HttpResponseBuilder">newResponse[H: seq[(string, string)]](statusCode: int; body: ByteView;
+                                      headers: H): HttpResponseBuilder</a></li>
+<li><a class="reference" href="#newResponse%2Cint%2Csinkstring%2CH" title="newResponse[H: seq[(string, string)]](statusCode: int; body: sink string;
+                                      headers: H): HttpResponseBuilder">newResponse[H: seq[(string, string)]](statusCode: int; body: sink string;
+                                      headers: H): HttpResponseBuilder</a></li>
 
 </ul>
 <ul class="simple nested-toc-section">onShutdown
@@ -333,6 +366,19 @@
 </ul>
 <ul class="simple nested-toc-section">rawHttp1Headers
   <li><a class="reference" href="#rawHttp1Headers%2CByteView%2Cint" title="rawHttp1Headers(raw: ByteView; count: int): HttpHeadersView">rawHttp1Headers(raw: ByteView; count: int): HttpHeadersView</a></li>
+<li><a class="reference" href="#rawHttp1Headers%2CByteView%2Cint%2CHttp1LineLengths" title="rawHttp1Headers(raw: ByteView; count: int; lengths: Http1LineLengths): HttpHeadersView">rawHttp1Headers(raw: ByteView; count: int; lengths: Http1LineLengths): HttpHeadersView</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">recycleBody
+  <li><a class="reference" href="#recycleBody%2CHttpResponseBuilder" title="recycleBody(resp: var HttpResponseBuilder)">recycleBody(resp: var HttpResponseBuilder)</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">releaseWritten
+  <li><a class="reference" href="#releaseWritten%2CCpsFuture%5BHttpResponseBuilder%5D" title="releaseWritten(response: var CpsFuture[HttpResponseBuilder])">releaseWritten(response: var CpsFuture[HttpResponseBuilder])</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">retainReplyInput
+  <li><a class="reference" href="#retainReplyInput%2CHttpRequest%2CByteView" title="retainReplyInput(req: var HttpRequest; bytes: ByteView)">retainReplyInput(req: var HttpRequest; bytes: ByteView)</a></li>
 
 </ul>
 <ul class="simple nested-toc-section">setBody
@@ -415,7 +461,13 @@
     <p class="module-desc"><p>HTTP Server Types</p>
 <p>Core types for the HTTP server: HttpRequest, HttpResponseBuilder, HttpHandler, HttpServerConfig, HttpServer.</p>
 Borrow a decoder-owned header field sequence.</p>
-    <div class="section" id="7">
+    <div class="section" id="6">
+  <h1><a class="toc-backref" href="#6">Imports</a></h1>
+  <dl class="item">
+    <a class="reference external" href="private/header_name.html">private/header_name</a>
+  </dl>
+</div>
+<div class="section" id="7">
   <h1><a class="toc-backref" href="#7">Types</a></h1>
   <dl class="item">
     <div id="ByteView">
@@ -428,8 +480,17 @@ Borrow a decoder-owned header field sequence.</p>
     
   </dd>
 </div>
+<div id="Http1LineLengths">
+  <dt><pre><a href="types.html#Http1LineLengths"><span class="Identifier">Http1LineLengths</span></a> <span class="Other">=</span> <span class="Identifier">array</span><span class="Other">[</span><span class="DecNumber">7</span><span class="Other">,</span> <span class="Identifier">uint8</span><span class="Other">]</span></pre></dt>
+  <dd>
+
+    Lengths of leading HTTP/1 fields without CRLF. Zero means scan the line.
+
+  </dd>
+</div>
 <div id="HttpHandler">
-  <dt><pre><a href="types.html#HttpHandler"><span class="Identifier">HttpHandler</span></a> <span class="Other">=</span> <span class="Keyword">proc</span> <span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span><a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span> {.<span class="Identifier">closure</span>.}</pre></dt>
+  <dt><pre><a href="types.html#HttpHandler"><span class="Identifier">HttpHandler</span></a> {.<span class="Identifier">cpsAwaitVia</span><span class="Other">:</span> <span class="Identifier">callThrough</span>.} <span class="Other">=</span> <span class="Keyword">proc</span> <span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span>
+    <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span> {.<span class="Identifier">closure</span>.}</pre></dt>
   <dd>
     
     
@@ -750,6 +811,19 @@ Borrow a decoder-owned header field sequence.</p>
 </div>
 
 </div>
+<div id="complete-procs-all">
+  <div id="complete,CpsFuture[HttpResponseBuilder],sinkHttpResponseBuilder">
+  <dt><pre><span class="Keyword">proc</span> <a href="#complete%2CCpsFuture%5BHttpResponseBuilder%5D%2CsinkHttpResponseBuilder"><span class="Identifier">complete</span></a><span class="Other">(</span><span class="Identifier">fut</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span><a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span><span class="Other">;</span> <span class="Identifier">val</span><span class="Other">:</span> <span class="Identifier">sink</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">)</span> {.
+    <span class="Identifier">inline</span><span class="Other">,</span> <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RuntimeAffinityError</span><span class="Other">,</span> <span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Publish a response when the application finishes its own future. A last use transfers its header list; retained values remain independent.
+
+  </dd>
+</div>
+
+</div>
 <div id="contains-procs-all">
   <div id="contains,ByteView,string">
   <dt><pre><span class="Keyword">proc</span> <a href="#contains%2CByteView%2Cstring"><span class="Identifier">contains</span></a><span class="Other">(</span><span class="Identifier">v</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a><span class="Other">;</span> <span class="Identifier">needle</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">bool</span> {.<span class="Identifier">inline</span><span class="Other">,</span> <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
@@ -769,6 +843,18 @@ Borrow a decoder-owned header field sequence.</p>
     
     Internal control response used by <tt class="docutils literal"><span class="pre"><span class="Identifier">before</span></span></tt> middleware to continue.
     
+  </dd>
+</div>
+
+</div>
+<div id="copyBody-procs-all">
+  <div id="copyBody,HttpResponseBuilder,ByteView">
+  <dt><pre><span class="Keyword">proc</span> <a href="#copyBody%2CHttpResponseBuilder%2CByteView"><span class="Identifier">copyBody</span></a><span class="Other">(</span><span class="Identifier">resp</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a><span class="Other">)</span> {.<span class="Identifier">inline</span><span class="Other">,</span>
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Make an owned copy of a view before exposing the response to a caller that can retain it. The source may be a slice of this response itself.
+
   </dd>
 </div>
 
@@ -837,7 +923,15 @@ Borrow a decoder-owned header field sequence.</p>
 
 </div>
 <div id="getHeader-procs-all">
-  <div id="getHeader,HttpRequest,string">
+  <div id="getHeader,HttpRequest,static[string]">
+  <dt><pre><span class="Keyword">proc</span> <a href="#getHeader%2CHttpRequest%2Cstatic%5Bstring%5D"><span class="Identifier">getHeader</span></a><span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">name</span><span class="Other">:</span> <span class="Identifier">static</span><span class="Other">[</span><span class="Identifier">string</span><span class="Other">]</span><span class="Other">)</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a></pre></dt>
+  <dd>
+
+    Precompute the ASCII case mask for a literal field name.
+
+  </dd>
+</div>
+<div id="getHeader,HttpRequest,string">
   <dt><pre><span class="Keyword">proc</span> <a href="#getHeader%2CHttpRequest%2Cstring"><span class="Identifier">getHeader</span></a><span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">name</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
     <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
@@ -893,6 +987,42 @@ Borrow a decoder-owned header field sequence.</p>
 </div>
 
 </div>
+<div id="hasReplyInput-procs-all">
+  <div id="hasReplyInput,HttpRequest">
+  <dt><pre><span class="Keyword">proc</span> <a href="#hasReplyInput%2CHttpRequest"><span class="Identifier">hasReplyInput</span></a><span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">bool</span> {.<span class="Identifier">inline</span><span class="Other">,</span> <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Whether the connection has offered request bytes through write completion.
+
+  </dd>
+</div>
+
+</div>
+<div id="http1FieldNameLength-procs-all">
+  <div id="http1FieldNameLength,ByteView">
+  <dt><pre><span class="Keyword">proc</span> <a href="#http1FieldNameLength%2CByteView"><span class="Identifier">http1FieldNameLength</span></a><span class="Other">(</span><span class="Identifier">line</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">int</span> {.<span class="Identifier">inline</span><span class="Other">,</span> <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Return the length of the initial token followed by a colon, or zero. Validate as we find the separator, including on trailer fields.
+
+  </dd>
+</div>
+
+</div>
+<div id="inReplyInput-procs-all">
+  <div id="inReplyInput,HttpRequest,ByteView">
+  <dt><pre><span class="Keyword">proc</span> <a href="#inReplyInput%2CHttpRequest%2CByteView"><span class="Identifier">inReplyInput</span></a><span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">bool</span> {.<span class="Identifier">inline</span><span class="Other">,</span> <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Test the actual retained range. A decoded parameter or a replacement body need not point into the connection's request buffer.
+
+  </dd>
+</div>
+
+</div>
 <div id="isTrustedProxyAddress-procs-all">
   <div id="isTrustedProxyAddress,string,seq[string]">
   <dt><pre><span class="Keyword">proc</span> <a href="#isTrustedProxyAddress%2Cstring%2Cseq%5Bstring%5D"><span class="Identifier">isTrustedProxyAddress</span></a><span class="Other">(</span><span class="Identifier">ip</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">;</span> <span class="Identifier">cidrs</span><span class="Other">:</span> <span class="Identifier">seq</span><span class="Other">[</span><span class="Identifier">string</span><span class="Other">]</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">bool</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
@@ -930,7 +1060,7 @@ Borrow a decoder-owned header field sequence.</p>
     <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Validate borrowed header bytes without materializing a string.
+    Validate a borrowed field without copying it. Check one block at a time so a bad byte in a long field can stop the scan early.
     
   </dd>
 </div>
@@ -938,7 +1068,7 @@ Borrow a decoder-owned header field sequence.</p>
   <dt><pre><span class="Keyword">proc</span> <a href="#isValidHeaderValue%2Cstring"><span class="Identifier">isValidHeaderValue</span></a><span class="Other">(</span><span class="Identifier">value</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">bool</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Strict header value validation: rejects CR/LF and control chars (except HTAB).
+    Apply the same field value rules to owned and borrowed bytes.
     
   </dd>
 </div>
@@ -1019,9 +1149,18 @@ Borrow a decoder-owned header field sequence.</p>
 
 </div>
 <div id="newResponse-procs-all">
-  <div id="newResponse,int,ByteView,seq[]">
-  <dt><pre><span class="Keyword">proc</span> <a href="#newResponse%2Cint%2CByteView%2Cseq%5B%5D"><span class="Identifier">newResponse</span></a><span class="Other">(</span><span class="Identifier">statusCode</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a><span class="Other">;</span>
-                 <span class="Identifier">headers</span><span class="Other">:</span> <span class="Identifier">seq</span><span class="Other">[</span><span class="Other">(</span><span class="Identifier">string</span><span class="Other">,</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">]</span> <span class="Other">=</span> <span class="Operator">@</span><span class="Other">[</span><span class="Other">]</span><span class="Other">)</span><span class="Other">:</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a> {.
+  <div id="newResponse,HttpRequest,int,ByteView">
+  <dt><pre><span class="Keyword">proc</span> <a href="#newResponse%2CHttpRequest%2Cint%2CByteView"><span class="Identifier">newResponse</span></a><span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">statusCode</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a><span class="Other">)</span><span class="Other">:</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a> {.
+    <span class="Identifier">inline</span><span class="Other">,</span> <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Borrow an input slice through the write. Own any other nonempty view.
+
+  </dd>
+</div>
+<div id="newResponse,int,ByteView,sinkseq[]">
+  <dt><pre><span class="Keyword">proc</span> <a href="#newResponse%2Cint%2CByteView%2Csinkseq%5B%5D"><span class="Identifier">newResponse</span></a><span class="Other">(</span><span class="Identifier">statusCode</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a><span class="Other">;</span>
+                 <span class="Identifier">headers</span><span class="Other">:</span> <span class="Identifier">sink</span> <span class="Identifier">seq</span><span class="Other">[</span><span class="Other">(</span><span class="Identifier">string</span><span class="Other">,</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">]</span> <span class="Other">=</span> <span class="Operator">@</span><span class="Other">[</span><span class="Other">]</span><span class="Other">)</span><span class="Other">:</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a> {.
     <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
@@ -1029,14 +1168,32 @@ Borrow a decoder-owned header field sequence.</p>
     
   </dd>
 </div>
-<div id="newResponse,int,sinkstring,seq[]">
-  <dt><pre><span class="Keyword">proc</span> <a href="#newResponse%2Cint%2Csinkstring%2Cseq%5B%5D"><span class="Identifier">newResponse</span></a><span class="Other">(</span><span class="Identifier">statusCode</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <span class="Identifier">sink</span> <span class="Identifier">string</span> <span class="Other">=</span> <span class="StringLit">&quot;&quot;</span><span class="Other">;</span>
-                 <span class="Identifier">headers</span><span class="Other">:</span> <span class="Identifier">seq</span><span class="Other">[</span><span class="Other">(</span><span class="Identifier">string</span><span class="Other">,</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">]</span> <span class="Other">=</span> <span class="Operator">@</span><span class="Other">[</span><span class="Other">]</span><span class="Other">)</span><span class="Other">:</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a> {.
+<div id="newResponse,int,sinkstring,sinkseq[]">
+  <dt><pre><span class="Keyword">proc</span> <a href="#newResponse%2Cint%2Csinkstring%2Csinkseq%5B%5D"><span class="Identifier">newResponse</span></a><span class="Other">(</span><span class="Identifier">statusCode</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <span class="Identifier">sink</span> <span class="Identifier">string</span> <span class="Other">=</span> <span class="StringLit">&quot;&quot;</span><span class="Other">;</span>
+                 <span class="Identifier">headers</span><span class="Other">:</span> <span class="Identifier">sink</span> <span class="Identifier">seq</span><span class="Other">[</span><span class="Other">(</span><span class="Identifier">string</span><span class="Other">,</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">]</span> <span class="Other">=</span> <span class="Operator">@</span><span class="Other">[</span><span class="Other">]</span><span class="Other">)</span><span class="Other">:</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a> {.
     <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
     Create a response that owns its body across copies and asynchronous writes.
     
+  </dd>
+</div>
+<div id="newResponse,int,ByteView,H">
+  <dt><pre><span class="Keyword">proc</span> <a href="#newResponse%2Cint%2CByteView%2CH"><span class="Identifier">newResponse</span></a><span class="Other">[</span><span class="Identifier">H</span><span class="Other">:</span> <span class="Identifier">seq</span><span class="Other">[</span><span class="Other">(</span><span class="Identifier">string</span><span class="Other">,</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">]</span><span class="Other">]</span><span class="Other">(</span><span class="Identifier">statusCode</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a><span class="Other">;</span>
+    <span class="Identifier">headers</span><span class="Other">:</span> <span class="Identifier">H</span><span class="Other">)</span><span class="Other">:</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a></pre></dt>
+  <dd>
+
+    Build a borrowed response using the original header parameter type.
+
+  </dd>
+</div>
+<div id="newResponse,int,sinkstring,H">
+  <dt><pre><span class="Keyword">proc</span> <a href="#newResponse%2Cint%2Csinkstring%2CH"><span class="Identifier">newResponse</span></a><span class="Other">[</span><span class="Identifier">H</span><span class="Other">:</span> <span class="Identifier">seq</span><span class="Other">[</span><span class="Other">(</span><span class="Identifier">string</span><span class="Other">,</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">]</span><span class="Other">]</span><span class="Other">(</span><span class="Identifier">statusCode</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <span class="Identifier">sink</span> <span class="Identifier">string</span><span class="Other">;</span>
+    <span class="Identifier">headers</span><span class="Other">:</span> <span class="Identifier">H</span><span class="Other">)</span><span class="Other">:</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a></pre></dt>
+  <dd>
+
+    Build an owned response using the original header parameter type.
+
   </dd>
 </div>
 
@@ -1085,6 +1242,51 @@ Borrow a decoder-owned header field sequence.</p>
     
     Construct a header view over an HTTP/1 wire block.
     
+  </dd>
+</div>
+<div id="rawHttp1Headers,ByteView,int,Http1LineLengths">
+  <dt><pre><span class="Keyword">proc</span> <a href="#rawHttp1Headers%2CByteView%2Cint%2CHttp1LineLengths"><span class="Identifier">rawHttp1Headers</span></a><span class="Other">(</span><span class="Identifier">raw</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a><span class="Other">;</span> <span class="Identifier">count</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span> <span class="Identifier">lengths</span><span class="Other">:</span> <a href="types.html#Http1LineLengths"><span class="Identifier">Http1LineLengths</span></a><span class="Other">)</span><span class="Other">:</span> <a href="types.html#HttpHeadersView"><span class="Identifier">HttpHeadersView</span></a> {.
+    <span class="Identifier">inline</span><span class="Other">,</span> <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    The parser has already located the first few CRLF boundaries.
+
+  </dd>
+</div>
+
+</div>
+<div id="recycleBody-procs-all">
+  <div id="recycleBody,HttpResponseBuilder">
+  <dt><pre><span class="Keyword">proc</span> <a href="#recycleBody%2CHttpResponseBuilder"><span class="Identifier">recycleBody</span></a><span class="Other">(</span><span class="Identifier">resp</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">)</span> {.<span class="Identifier">inline</span><span class="Other">,</span> <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    After the last write, keep at most one spare owner per thread. Cap its spare capacity at 8 KiB. Release large buffers immediately and leave bodies retained by middleware or other callers untouched.
+
+  </dd>
+</div>
+
+</div>
+<div id="releaseWritten-procs-all">
+  <div id="releaseWritten,CpsFuture[HttpResponseBuilder]">
+  <dt><pre><span class="Keyword">proc</span> <a href="#releaseWritten%2CCpsFuture%5BHttpResponseBuilder%5D"><span class="Identifier">releaseWritten</span></a><span class="Other">(</span><span class="Identifier">response</span><span class="Other">:</span> <span class="Keyword">var</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span><a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span><span class="Other">)</span> {.<span class="Identifier">inline</span><span class="Other">,</span>
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">CatchableError</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Give up the driver's reference after a successful write. Never change a published result. A new response can reuse the storage only once the old future and every copy have released it.
+
+  </dd>
+</div>
+
+</div>
+<div id="retainReplyInput-procs-all">
+  <div id="retainReplyInput,HttpRequest,ByteView">
+  <dt><pre><span class="Keyword">proc</span> <a href="#retainReplyInput%2CHttpRequest%2CByteView"><span class="Identifier">retainReplyInput</span></a><span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">bytes</span><span class="Other">:</span> <a href="types.html#ByteView"><span class="Identifier">ByteView</span></a><span class="Other">)</span> {.<span class="Identifier">inline</span><span class="Other">,</span>
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    The connection driver keeps this input unchanged until the write settles. Only a handler running under that driver may borrow from it for a reply.
+
   </dd>
 </div>
 
@@ -1302,7 +1504,7 @@ Borrow a decoder-owned header field sequence.</p>
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-22 14:39:34 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-26 06:31:58 UTC</small>
       </div>
     </div>
   </div>

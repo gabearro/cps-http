@@ -1,0 +1,10 @@
+nimTitle	webrtc_sdp	cps/http/shared/private/webrtc_sdp.html	module cps/http/shared/private/webrtc_sdp		0
+nim	MaxWebRtcSdpBytes	cps/http/shared/private/webrtc_sdp.html#MaxWebRtcSdpBytes	const MaxWebRtcSdpBytes		9
+nim	WebRtcMaxMessage	cps/http/shared/private/webrtc_sdp.html#WebRtcMaxMessage	const WebRtcMaxMessage		10
+nim	WebRtcSctpPort	cps/http/shared/private/webrtc_sdp.html#WebRtcSctpPort	const WebRtcSctpPort		11
+nim	WebRtcError	cps/http/shared/private/webrtc_sdp.html#WebRtcError	object WebRtcError		16
+nim	WebRtcCandidateFilter	cps/http/shared/private/webrtc_sdp.html#WebRtcCandidateFilter	type WebRtcCandidateFilter		18
+nim	WebRtcDescription	cps/http/shared/private/webrtc_sdp.html#WebRtcDescription	object WebRtcDescription		20
+nim	parseWebRtcSdp	cps/http/shared/private/webrtc_sdp.html#parseWebRtcSdp,string,WebRtcCandidateFilter	proc parseWebRtcSdp(sdp: string; publicOnly = false;\n               candidateFilter: WebRtcCandidateFilter = nil): WebRtcDescription		63
+nim	validateWebRtcSdp	cps/http/shared/private/webrtc_sdp.html#validateWebRtcSdp,string,WebRtcCandidateFilter	proc validateWebRtcSdp(sdp: string; publicOnly = false;\n                  candidateFilter: WebRtcCandidateFilter = nil)		154
+nim	localWebRtcSdp	cps/http/shared/private/webrtc_sdp.html#localWebRtcSdp,WebRtcDescription,bool	proc localWebRtcSdp(description: WebRtcDescription; publicOnly: bool): string		159

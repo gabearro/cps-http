@@ -18,6 +18,7 @@ import cps/runtime
 import cps/transform
 import cps/eventloop
 import ./types
+import ./private/response_fields
 import ./router
 import ./sse
 import ./ws
@@ -42,26 +43,31 @@ proc prefixedPathExpr(prefix: string, pathNode: NimNode): NimNode {.compileTime.
     return newStrLitNode(prefix & pathNode.strVal)
   if prefix.len == 0:
     return pathNode
-  result = newCall(mkIdent("&"), newStrLitNode(prefix), pathNode)
+  result = newCall(bindSym"&", newStrLitNode(prefix), pathNode)
+
+proc routePattern(path, meth: string): seq[PathSegment] {.compileTime.} =
+  try:
+    result = parsePath(path)
+  except ValueError as e:
+    doAssert false, "Invalid route pattern for " & meth & " " & path & ": " & e.msg
 
 proc emitRoutePathConst(stmts: var NimNode, prefix: string, pathNode: NimNode,
                         methodLabel: string): NimNode {.compileTime.} =
-  ## Emits:
-  ##   let routePath = <prefix & pathExpr>
-  ##   static: discard parsePath(<prefix & pathExpr>)
-  ## Returns the generated route path symbol.
-  let routePathSym = genSym(nskLet, "routePath")
-  let routePathExpr = prefixedPathExpr(prefix, pathNode)
-  let methodLit = newStrLitNode(methodLabel)
+  let path = prefixedPathExpr(prefix, pathNode)
+  let verb = newStrLitNode(methodLabel)
+  if pathNode.kind notin {nnkStrLit..nnkTripleStrLit}:
+    # A user expression can observe startup state or produce a different
+    # value in the VM. Keep its original evaluation point and validation.
+    let actual = genSym(nskLet, "routePath")
+    stmts.add quote do:
+      let `actual` = `path`
+      static: discard routePattern(`path`, `verb`)
+    return newCall(bindSym"parsePath", actual)
+  # Reuse the segments that passed validation at compile time.
+  let segments = genSym(nskConst, "segments")
   stmts.add quote do:
-    let `routePathSym` = `routePathExpr`
-    static:
-      try:
-        discard parsePath(`routePathExpr`)
-      except ValueError as e:
-        doAssert false,
-          "Invalid route pattern for " & `methodLit` & " " & `routePathExpr` & ": " & e.msg
-  routePathSym
+    const `segments` = routePattern(`path`, `verb`)
+  segments
 
 # ============================================================
 # Rewrite context (macro hygiene)
@@ -120,26 +126,84 @@ proc newRewriteCtx(reqId, ppId, qpId: NimNode): RewriteCtx {.compileTime.} =
 # Handler body rewriting
 # ============================================================
 
-proc routeResponse(req: HttpRequest, status: int, body: sink string,
-                   headers: seq[(string, string)]): HttpResponseBuilder {.inline.} =
-  newResponse(status, body, headers)
+proc joinRouteHeaders(headers, extra: sink seq[(string, string)]): seq[(string, string)] =
+  # A handler that supplies its own fields often has no earlier ones.
+  if headers.len == 0: return move(extra)
+  result = move(headers)
+  for entry in extra.mitems:
+    result.add(move(entry))
 
-proc containsView(outer, inner: ByteView): bool {.inline.} =
-  # Check the extent without forming a pointer beyond the original span.
-  if inner.len > outer.len: return false
-  let base = cast[uint](outer.data)
-  let start = cast[uint](inner.data)
-  start >= base and start - base <= uint(outer.len - inner.len)
+proc joinRouteHeaders(headers: sink seq[(string, string)],
+                      extra: (string, string)): seq[(string, string)] =
+  # In particular, do not move a literal tuple out of read-only storage.
+  result = if headers.len > 0: move(headers) else: reserveFields(1)
+  result.add(extra)
+
+proc joinRouteHeaders[N: static[int]](headers: sink seq[(string, string)],
+                      extra: array[N, (string, string)]): seq[(string, string)] =
+  result = if headers.len > 0: move(headers) else: reserveFields(N)
+  result.add(extra)
+
+proc routeResponse(req: HttpRequest, status: int, body: sink string,
+                   headers: sink seq[(string, string)]): HttpResponseBuilder {.inline.} =
+  result = newResponse(status, body)
+  result.headers = move(headers)
 
 proc routeResponse(req: HttpRequest, status: int, body: ByteView,
-                   headers: seq[(string, string)]): HttpResponseBuilder {.inline.} =
-  # A decoded parameter, a split path or a temporary can disappear as
-  # soon as the handler returns. Keep such bytes with the response.
-  # The HTTP/1 driver holds its request buffer through the pending write.
-  if body.len == 0 or (req.reader != nil and
-      (req.path.containsView(body) or req.body.containsView(body))):
-    return newResponse(status, body, headers)
-  newResponse(status, body.toString(), headers)
+                   headers: sink seq[(string, string)]): HttpResponseBuilder {.inline.} =
+  result = newResponse(req, status, body)
+  result.headers = move(headers)
+
+proc routeLiteral(status: int, body: static string,
+                  headers: sink seq[(string, string)]): HttpResponseBuilder {.inline.} =
+  # Literal bytes have static lifetime even if a write suspends.
+  const text = body
+  result = newResponse(status, view(text))
+  result.headers = move(headers)
+
+proc replyCall(req, status, body, headers: NimNode): NimNode {.compileTime.} =
+  # Restrict static evaluation to literals. Constant-folding arbitrary
+  # application expressions can embed large generated data in the binary.
+  let call =
+    if body.kind in {nnkStrLit..nnkTripleStrLit}:
+      newCall(bindSym"routeLiteral", status, body, headers)
+    else:
+      newCall(bindSym"routeResponse", req, status, body, headers)
+  nnkReturnStmt.newTree(call)
+
+proc canRunDirect(body: NimNode): bool {.compileTime.} =
+  # Only run a route or hook as a regular proc when it has no suspension points.
+  if body.kind in {nnkIdent, nnkSym} and body.eqIdent("await"): return false
+  for child in body:
+    if not canRunDirect(child): return false
+  true
+
+macro routeFieldList(headers, entries: untyped): untyped =
+  # Keep the temporary local to this expression, even inside a CPS frame.
+  let fields = genSym(nskVar, "replyFields")
+  let count = newLit(entries.len)
+  var writes = newStmtList()
+  for entry in entries:
+    writes.add quote do:
+      `fields`.add(`entry`)
+  result = quote do:
+    block:
+      var `fields` = `headers`
+      if `fields`.len == 0: `fields` = reserveFields(`count`)
+      `writes`
+      move(`fields`)
+
+proc responseFields(headers, extra: NimNode): NimNode {.compileTime.} =
+  # A sequence constructor would allocate a fresh list before the handler
+  # could use the empty list returned by the previous completed write.
+  # Keep ordinary sequence expressions and suspended producers intact.
+  if extra.kind == nnkPrefix and extra.len == 2 and extra[0].eqIdent("@") and
+      extra[1].kind == nnkBracket and extra[1].len in 1 .. 16 and canRunDirect(extra):
+    for entry in extra[1]:
+      if entry.kind notin {nnkPar, nnkTupleConstr} or entry.len != 2:
+        return newCall(bindSym"joinRouteHeaders", headers, extra)
+    return newCall(bindSym"routeFieldList", headers, extra[1])
+  newCall(bindSym"joinRouteHeaders", headers, extra)
 
 proc rewriteHandlerBody(body: NimNode): NimNode =
   ## Recursively rewrite DSL sugar in handler bodies.
@@ -166,21 +230,12 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
 
     case name
     of "respond":
-      if body.len == 3:
-        let code = body[1]
-        let respBody = rewriteHandlerBody(body[2])
-        return quote do:
-          return routeResponse(`reqId`, `code`, `respBody`, `hdrsId`)
-      elif body.len == 4:
-        let code = body[1]
-        let respBody = rewriteHandlerBody(body[2])
-        let extraHdrs = rewriteHandlerBody(body[3])
-        return quote do:
-          return routeResponse(`reqId`, `code`, `respBody`, `hdrsId` & `extraHdrs`)
-      elif body.len == 2:
-        let code = body[1]
-        return quote do:
-          return newResponse(`code`, "", `hdrsId`)
+      if body.len in 2..4:
+        let bytes = if body.len >= 3: rewriteHandlerBody(body[2]) else: newLit("")
+        let fields = if body.len == 4:
+                       responseFields(hdrsId, rewriteHandlerBody(body[3]))
+                     else: hdrsId
+        return replyCall(reqId, body[1], bytes, fields)
 
     of "body":
       if body.len == 1:
@@ -249,32 +304,32 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
         let code = body[1]
         let respBody = rewriteHandlerBody(body[2])
         return quote do:
-          return jsonResponse(`code`, `respBody`, `hdrsId`)
+          return typedReply(`code`, `respBody`, rtJson, `hdrsId`)
 
     of "html":
       if body.len == 3:
         let code = body[1]
         let respBody = rewriteHandlerBody(body[2])
         return quote do:
-          return htmlResponse(`code`, `respBody`, `hdrsId`)
+          return typedReply(`code`, `respBody`, rtHtml, `hdrsId`)
 
     of "text":
       if body.len == 3:
         let code = body[1]
         let respBody = rewriteHandlerBody(body[2])
         return quote do:
-          return textResponse(`code`, `respBody`, `hdrsId`)
+          return typedReply(`code`, `respBody`, rtText, `hdrsId`)
 
     of "redirect":
       if body.len == 2:
         let location = body[1]
         return quote do:
-          return redirectResponse(`location`)
+          return routeRedirect(`location`)
       elif body.len == 3:
         let code = body[1]
         let location = body[2]
         return quote do:
-          return redirectResponse(`location`, `code`)
+          return routeRedirect(`location`, `code`)
 
     of "setCookie":
       if body.len == 3:
@@ -297,26 +352,26 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
         # created "/location"
         let loc = rewriteHandlerBody(body[1])
         return quote do:
-          return newResponse(201, "", `hdrsId` & @[("Location", `loc`)])
+          return routeResponse(`reqId`, 201, "", joinRouteHeaders(`hdrsId`, @[("Location", `loc`)]))
       elif body.len == 3:
         # created "/location", body
         let loc = rewriteHandlerBody(body[1])
         let respBody = rewriteHandlerBody(body[2])
         return quote do:
-          return routeResponse(`reqId`, 201, `respBody`, `hdrsId` & @[("Location", `loc`)])
+          return routeResponse(`reqId`, 201, `respBody`, joinRouteHeaders(`hdrsId`, @[("Location", `loc`)]))
 
     of "noContent":
       return quote do:
-        return newResponse(204, "", `hdrsId`)
+        return routeResponse(`reqId`, 204, "", `hdrsId`)
 
     of "notModified":
       return quote do:
-        return newResponse(304, "", `hdrsId`)
+        return routeResponse(`reqId`, 304, "", `hdrsId`)
 
     of "badRequest":
       if body.len == 1:
         return quote do:
-          return newResponse(400, "", `hdrsId`)
+          return routeResponse(`reqId`, 400, "", `hdrsId`)
       elif body.len == 2:
         let respBody = rewriteHandlerBody(body[1])
         return quote do:
@@ -325,7 +380,7 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
     of "unauthorized":
       if body.len == 1:
         return quote do:
-          return newResponse(401, "", `hdrsId`)
+          return routeResponse(`reqId`, 401, "", `hdrsId`)
       elif body.len == 2:
         let respBody = rewriteHandlerBody(body[1])
         return quote do:
@@ -334,7 +389,7 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
     of "forbidden":
       if body.len == 1:
         return quote do:
-          return newResponse(403, "", `hdrsId`)
+          return routeResponse(`reqId`, 403, "", `hdrsId`)
       elif body.len == 2:
         let respBody = rewriteHandlerBody(body[1])
         return quote do:
@@ -343,7 +398,7 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
     of "serverError":
       if body.len == 1:
         return quote do:
-          return newResponse(500, "", `hdrsId`)
+          return routeResponse(`reqId`, 500, "", `hdrsId`)
       elif body.len == 2:
         let respBody = rewriteHandlerBody(body[1])
         return quote do:
@@ -456,11 +511,11 @@ proc rewriteHandlerBody(body: NimNode): NimNode =
     of "halt":
       if body.len == 1:
         return quote do:
-          return newResponse(200, "", `hdrsId`)
+          return routeResponse(`reqId`, 200, "", `hdrsId`)
       elif body.len == 2:
         let code = body[1]
         return quote do:
-          return newResponse(`code`, "", `hdrsId`)
+          return routeResponse(`reqId`, `code`, "", `hdrsId`)
       elif body.len == 3:
         let code = body[1]
         let respBody = rewriteHandlerBody(body[2])
@@ -986,15 +1041,24 @@ proc addParserCacheLocals(stmts: var NimNode, rewrittenBody: NimNode,
     stmts.add newVarStmt(ctx.jsonParsedId, newLit(false))
     stmts.add newVarStmt(ctx.jsonBodyId, newCall(mkIdent("newJNull")))
 
+proc handlerResult(): NimNode {.compileTime.} =
+  when declared(CpsPoll):
+    return nnkBracketExpr.newTree(mkIdent("CpsPoll"), mkIdent("HttpResponseBuilder"))
+  nnkBracketExpr.newTree(mkIdent("CpsFuture"), mkIdent("HttpResponseBuilder"))
+
+proc emptyFields(): NimNode {.compileTime.} =
+  # A route needs no sequence buffer until it sets its first field.
+  result = quote do: default(seq[(string, string)])
+
 proc buildHandlerProc(handlerName: NimNode, rewrittenBody: NimNode,
-                      ctx: RewriteCtx): NimNode {.compileTime.} =
-  ## Build a CPS handler proc from rewritten body.
+                      ctx: RewriteCtx, direct: NimNode = nil): NimNode {.compileTime.} =
+  ## A route can produce a value or a future through one generated body.
   let reqId = ctx.reqId
   let ppId = ctx.ppId
   let qpId = ctx.qpId
 
   var handlerBodyStmts = newStmtList()
-  handlerBodyStmts.add newVarStmt(ctx.headersId, newCall(newNimNode(nnkBracketExpr).add(mkIdent("newSeq"), newNimNode(nnkPar).add(mkIdent("string"), mkIdent("string")))))
+  handlerBodyStmts.add newVarStmt(ctx.headersId, emptyFields())
   addParserCacheLocals(handlerBodyStmts, rewrittenBody, ctx)
   if rewrittenBody.kind == nnkStmtList:
     for child in rewrittenBody:
@@ -1005,21 +1069,52 @@ proc buildHandlerProc(handlerName: NimNode, rewrittenBody: NimNode,
     newCall(mkIdent("newResponse"), newIntLitNode(200), newStrLitNode(""), ctx.headersId)
   )
 
+  if direct != nil:
+    # Keep one body. The selector can use its return value immediately
+    # while the installed adapter still produces a poll or failed future.
+    let ready = newProc(name = direct, params = [
+        mkIdent("HttpResponseBuilder"), newIdentDefs(reqId, mkIdent("HttpRequest")),
+        newIdentDefs(ppId, mkIdent("RouteParams")), newIdentDefs(qpId, mkIdent("RouteParams"))],
+        body = handlerBodyStmts)
+    let responseKind = handlerResult()
+    let adapter = quote do:
+      proc `handlerName`(req: HttpRequest, pp, qp: RouteParams): `responseKind` {.cps.} =
+        return `direct`(req, pp, qp)
+    return newStmtList(ready, adapter)
+  let returnType = handlerResult()
   result = newProc(
     name = handlerName,
     params = [
-      newNimNode(nnkBracketExpr).add(mkIdent("CpsFuture"), mkIdent("HttpResponseBuilder")),
+      returnType,
       newIdentDefs(reqId, mkIdent("HttpRequest")),
       newIdentDefs(ppId, mkIdent("RouteParams")),
       newIdentDefs(qpId, mkIdent("RouteParams"))
     ],
     body = handlerBodyStmts,
-    pragmas = newNimNode(nnkPragma).add(mkIdent("cps"))
+    pragmas = nnkPragma.newTree(mkIdent("cps"))
   )
 
 # ============================================================
 # Helper: parse named arguments from route definition
 # ============================================================
+
+proc builtInRoute(name, body: NimNode, contentType: string): NimNode {.compileTime.} =
+  # Literal bodies have static lifetime. Dynamic expressions still run
+  # on each request, with the usual response ownership rules.
+  let req = genSym(nskParam, "request")
+  let media = newLit(contentType)
+  let fields = quote do: joinRouteHeaders(@[], ("Content-Type", `media`))
+  let reply =
+    if body.kind in {nnkStrLit..nnkTripleStrLit}:
+      newCall(bindSym"routeLiteral", newLit(200), body, fields)
+    else:
+      newCall(bindSym"routeResponse", req, newLit(200), body, fields)
+  result = quote do:
+    proc `name`(`req`: HttpRequest, pp, qp: RouteParams): RouteOutcome {.closure.} =
+      when declared(CpsPoll):
+        return RouteOutcome(value: `reply`)
+      else:
+        return completedFuture(`reply`)
 
 proc extractRouteNameArg(stmt: NimNode): string {.compileTime.} =
   ## Check if a route definition has a name = "..." argument.
@@ -1034,12 +1129,146 @@ proc extractRouteNameArg(stmt: NimNode): string {.compileTime.} =
 # The router macro
 # ============================================================
 
-macro router*(body: untyped): untyped =
-  ## Define routes using a DSL. Returns an HttpHandler.
+type
+  DirectAfter = InlineAfter
+  HookStep = HttpHandler | AfterAction | DirectAfter
+
+template finishedResponse(response: untyped): untyped =
+  when declared(completedFutureOwned): completedFutureOwned(response)
+  else: completedFuture(response)
+
+proc runHook[T: HookStep](req: HttpRequest,
+    source: CpsFuture[HttpResponseBuilder], step: T): CpsFuture[HttpResponseBuilder] =
+  if source.hasError(): return source
+  when declared(readBorrowed):
+    let response {.cursor.} = source.readBorrowed()
+  else:
+    let response = source.read()
+  when T is HttpHandler:
+    # A before hook can respond directly instead of continuing the chain.
+    if response.control != rcContinue and response.statusCode != 0:
+      return source
+    step(req)
+  elif T is DirectAfter:
+    var unchanged = false
+    let replacement = step(req, response, response.headers, unchanged)
+    if unchanged: source
+    else: finishedResponse(replacement)
+  else:
+    futureResponse(step(req, response))
+
+proc publishHook(output, source: CpsFuture[HttpResponseBuilder]) =
+  if output.finished: return
+  when declared(completeFrom):
+    output.completeFrom(source)
+  else:
+    if source.isCancelled: output.cancel()
+    elif source.hasError(): output.fail(source.getError())
+    else: output.complete(source.read())
+
+proc cancelPending(output, pending: CpsFuture[HttpResponseBuilder]) =
+  proc stop() =
+    if output.isCancelled and not pending.finished: pending.cancel()
+  when declared(addFailureCallback):
+    if output.isLocalFast:
+      output.addFailureCallback(stop)
+      return
+  output.addCallback(stop)
+
+proc linkHook(output, pending: CpsFuture[HttpResponseBuilder]) =
+  cancelPending(output, pending)
+  pending.addCallback(proc() = publishHook(output, pending))
+
+proc pendingHook[T: HookStep](req: HttpRequest,
+    source: CpsFuture[HttpResponseBuilder], step: T): CpsFuture[HttpResponseBuilder] =
+  # Keep the callback environment off the synchronous path.
+  let output = newCpsFuture[HttpResponseBuilder]()
+  cancelPending(output, source)
+  source.addCallback(proc() =
+    if output.finished: return
+    try:
+      let next = runHook(req, source, step)
+      if next.finished: publishHook(output, next)
+      else: linkHook(output, next)
+    except CatchableError as err:
+      if not output.finished: output.fail(err)
+  )
+  output
+
+proc applyHook[T: HookStep](req: HttpRequest,
+    source: CpsFuture[HttpResponseBuilder], step: T): CpsFuture[HttpResponseBuilder] =
+  if not source.finished: return pendingHook(req, source, step)
+  try:
+    runHook(req, source, step)
+  except CatchableError as err:
+    failedFuture[HttpResponseBuilder](err)
+
+when declared(CpsPoll):
+
+  proc enterHook(check: InlineRoute): InlineMiddleware =
+    result = proc(req: HttpRequest, next: HttpHandler): RouteOutcome =
+      var reply = check(req, RouteParams(), queryParamsView(req.path))
+      if reply.future != nil:
+        result.future = applyHook(req, reply.future, next)
+      elif reply.value.control != rcContinue and reply.value.statusCode != 0:
+        result = move(reply)
+      else:
+        try: result = pollInlineHttpCall(next, req)
+        except CatchableError as err: result.future = failedFuture[HttpResponseBuilder](err)
+
+  proc leaveHook[T: DirectAfter | AfterAction](apply: T): InlineMiddleware =
+    result = proc(req: HttpRequest, next: HttpHandler): RouteOutcome =
+      var reply = pollInlineHttpCall(next, req)
+      if reply.future != nil:
+        result.future = applyHook(req, reply.future, apply)
+        return
+      try:
+        when T is DirectAfter:
+          var unchanged = false
+          result.value = apply(req, reply.value, reply.value.headers, unchanged)
+          if unchanged: result.value = move(reply.value)
+        else:
+          result = apply(req, move(reply.value))
+      except CatchableError as err:
+        result.future = failedFuture[HttpResponseBuilder](err)
+
+macro addUse(chain, hooks: typed, configured: Middleware): untyped =
+  # Let the compiler select the overload. Expressions such as factories,
+  # variables and closures with dynamic targets keep their evaluation point.
+  when declared(tryPollCpsCall):
+    var target = configured
+    while target.kind in {nnkHiddenStdConv, nnkHiddenSubConv}:
+      target = target[^1]
+    let req = genSym(nskParam, "request")
+    let next = genSym(nskParam, "next")
+    let call = tryPollCpsCall(newCall(target, req, next))
+    if call != nil:
+      let action = genSym(nskProc, "invoke")
+      return quote do:
+        block:
+          let ready: Middleware = `configured`
+          proc `action`(`req`: HttpRequest, `next`: HttpHandler): RouteOutcome {.closure.} =
+            `call`
+          `chain`.add ready
+          addMiddlewareEntry(`hooks`, ready, `action`)
+  result = quote do: `chain`.add `configured`
+
+proc buildRouter(body: NimNode, mutable: bool): NimNode {.compileTime.} =
+  var fixed = not mutable
+  let patterns = newNimNode(nnkBracket)
+  let actions = newNimNode(nnkBracket)
+  proc remember(verb, segments: NimNode, action: NimNode = nil) =
+    if segments.kind == nnkSym:
+      patterns.add nnkTupleConstr.newTree(verb, segments)
+      actions.add(if action != nil: action else: newNilLit())
+    else:
+      fixed = false
+
   let routesSym = genSym(nskVar, "routes")
   let globalMwSym = genSym(nskVar, "globalMiddlewares")
   let beforeMwSym = genSym(nskVar, "beforeMiddlewares")
   let afterMwSym = genSym(nskVar, "afterMiddlewares")
+  let hooks = genSym(nskVar, "hooks")
   let trailingSlashSym = genSym(nskVar, "trailingSlash")
 
   var stmts = newStmtList()
@@ -1052,6 +1281,7 @@ macro router*(body: untyped): untyped =
     var `globalMwSym`: seq[Middleware]
     var `beforeMwSym`: seq[Middleware]
     var `afterMwSym`: seq[Middleware]
+    var `hooks`: HookPlan
     var `trailingSlashSym`: TrailingSlashBehavior = tsbIgnore
     var `methodOverrideSym`: bool = false
 
@@ -1138,18 +1368,22 @@ macro router*(body: untyped): untyped =
 
           let routePathSym = emitRoutePathConst(stmts, prefix, patternNode, httpMethod)
           let methodLit = newStrLitNode(httpMethod)
+          let direct = if not mutable and declared(CpsPoll) and canRunDirect(rewrittenBody):
+                         genSym(nskProc, "reply")
+                       else: nil
+          remember(methodLit, routePathSym, if direct == nil: handlerName else: direct)
           let nameLit = newStrLitNode(routeName)
 
-          stmts.add buildHandlerProc(handlerName, rewrittenBody, rwCtx)
+          stmts.add buildHandlerProc(handlerName, rewrittenBody, rwCtx, direct)
 
           stmts.add quote do:
             `routesSym`.add RouteEntry(
               meth: `methodLit`,
-              segments: parsePath(`routePathSym`),
-              handler: `handlerName`,
+              segments: `routePathSym`,
               middlewares: `globalMwSym` & `groupMwSym`,
               name: `nameLit`
             )
+            `routesSym`[^1].installRoute(`handlerName`)
 
         of "sse":
           # SSE route: registers as GET, generates handler with SseWriter
@@ -1175,9 +1409,10 @@ macro router*(body: untyped): untyped =
           inc routeIdx
 
           let routePathSym = emitRoutePathConst(stmts, prefix, patternNode, "GET")
+          remember(newLit("GET"), routePathSym)
 
           var handlerBodyStmts = newStmtList()
-          handlerBodyStmts.add newVarStmt(rwCtx.headersId, newCall(newNimNode(nnkBracketExpr).add(mkIdent("newSeq"), newNimNode(nnkPar).add(mkIdent("string"), mkIdent("string")))))
+          handlerBodyStmts.add newVarStmt(rwCtx.headersId, emptyFields())
           addParserCacheLocals(handlerBodyStmts, rewrittenBody, rwCtx)
           handlerBodyStmts.add newNimNode(nnkLetSection).add(
             newNimNode(nnkIdentDefs).add(
@@ -1211,7 +1446,7 @@ macro router*(body: untyped): untyped =
           stmts.add quote do:
             `routesSym`.add RouteEntry(
               meth: "GET",
-              segments: parsePath(`routePathSym`),
+              segments: `routePathSym`,
               handler: `handlerName`,
               middlewares: `globalMwSym` & `groupMwSym`
             )
@@ -1240,9 +1475,10 @@ macro router*(body: untyped): untyped =
           inc routeIdx
 
           let routePathSym = emitRoutePathConst(stmts, prefix, patternNode, "GET")
+          remember(newLit("GET"), routePathSym)
 
           var handlerBodyStmts = newStmtList()
-          handlerBodyStmts.add newVarStmt(rwCtx.headersId, newCall(newNimNode(nnkBracketExpr).add(mkIdent("newSeq"), newNimNode(nnkPar).add(mkIdent("string"), mkIdent("string")))))
+          handlerBodyStmts.add newVarStmt(rwCtx.headersId, emptyFields())
           addParserCacheLocals(handlerBodyStmts, rewrittenBody, rwCtx)
           handlerBodyStmts.add newNimNode(nnkLetSection).add(
             newNimNode(nnkIdentDefs).add(
@@ -1276,7 +1512,7 @@ macro router*(body: untyped): untyped =
           stmts.add quote do:
             `routesSym`.add RouteEntry(
               meth: "GET",
-              segments: parsePath(`routePathSym`),
+              segments: `routePathSym`,
               handler: `handlerName`,
               middlewares: `globalMwSym` & `groupMwSym`
             )
@@ -1286,12 +1522,13 @@ macro router*(body: untyped): untyped =
             error("use expects exactly one middleware expression", stmt)
             continue
           let mwExpr = stmt[1]
-          if isRootScope:
+          let chain = if isRootScope: globalMwSym else: groupMwSym
+          if mutable:
             stmts.add quote do:
-              `globalMwSym`.add `mwExpr`
+              `chain`.add `mwExpr`
           else:
             stmts.add quote do:
-              `groupMwSym`.add `mwExpr`
+              addUse(`chain`, `hooks`, `mwExpr`)
 
         of "compress":
           if stmt.len == 1:
@@ -1350,7 +1587,8 @@ macro router*(body: untyped): untyped =
           let handlerName = genSym(nskProc, "staticHandler_" & $routeIdx)
           inc routeIdx
           let urlPrefixLit = newStrLitNode(urlPrefix)
-          let patternLit = newStrLitNode(urlPrefix & "/*")
+          let patternLit = emitRoutePathConst(stmts, "", newStrLitNode(urlPrefix & "/*"), "GET")
+          remember(newLit("GET"), patternLit)
 
           stmts.add quote do:
             proc `handlerName`(req: HttpRequest, pathParams: RouteParams,
@@ -1362,7 +1600,7 @@ macro router*(body: untyped): untyped =
           stmts.add quote do:
             `routesSym`.add RouteEntry(
               meth: "GET",
-              segments: parsePath(`patternLit`),
+              segments: `patternLit`,
               handler: `handlerName`,
               middlewares: `globalMwSym` & `groupMwSym`
             )
@@ -1400,7 +1638,7 @@ macro router*(body: untyped): untyped =
           let errorId = rwCtx.errorId
 
           var handlerBodyStmts = newStmtList()
-          handlerBodyStmts.add newVarStmt(rwCtx.headersId, newCall(newNimNode(nnkBracketExpr).add(mkIdent("newSeq"), newNimNode(nnkPar).add(mkIdent("string"), mkIdent("string")))))
+          handlerBodyStmts.add newVarStmt(rwCtx.headersId, emptyFields())
           addParserCacheLocals(handlerBodyStmts, rewrittenBody, rwCtx)
           if rewrittenBody.kind == nnkStmtList:
             for child in rewrittenBody:
@@ -1414,7 +1652,7 @@ macro router*(body: untyped): untyped =
           let handlerProc = newProc(
             name = handlerName,
             params = [
-              newNimNode(nnkBracketExpr).add(mkIdent("CpsFuture"), mkIdent("HttpResponseBuilder")),
+              handlerResult(),
               newIdentDefs(reqId, mkIdent("HttpRequest")),
               newIdentDefs(errorId, newNimNode(nnkRefTy).add(mkIdent("CatchableError"))),
               newIdentDefs(ppId, mkIdent("RouteParams")),
@@ -1439,7 +1677,7 @@ macro router*(body: untyped): untyped =
           inc routeIdx
 
           var bodyStmts = newStmtList()
-          bodyStmts.add newVarStmt(rwCtx.headersId, newCall(newNimNode(nnkBracketExpr).add(mkIdent("newSeq"), newNimNode(nnkPar).add(mkIdent("string"), mkIdent("string")))))
+          bodyStmts.add newVarStmt(rwCtx.headersId, emptyFields())
           addParserCacheLocals(bodyStmts, rewrittenBody, rwCtx)
           if rewrittenBody.kind == nnkStmtList:
             for child in rewrittenBody:
@@ -1451,47 +1689,33 @@ macro router*(body: untyped): untyped =
             newCall(mkIdent("continueResponse"))
           )
 
-          let beforeProc = newProc(
-            name = beforeProcName,
-            params = [
-              newNimNode(nnkBracketExpr).add(mkIdent("CpsFuture"), mkIdent("HttpResponseBuilder")),
-              newIdentDefs(reqId, mkIdent("HttpRequest")),
-              newIdentDefs(ppId, mkIdent("RouteParams")),
-              newIdentDefs(qpId, mkIdent("RouteParams"))
-            ],
-            body = bodyStmts,
-            pragmas = newNimNode(nnkPragma).add(mkIdent("cps"))
-          )
-          stmts.add beforeProc
+          let resultType = handlerResult()
+          let pragmas = nnkPragma.newTree(mkIdent("cps"))
+          stmts.add newProc(name = beforeProcName, params = [
+            resultType, newIdentDefs(reqId, mkIdent("HttpRequest")),
+            newIdentDefs(ppId, mkIdent("RouteParams")),
+            newIdentDefs(qpId, mkIdent("RouteParams"))],
+            body = bodyStmts, pragmas = pragmas)
 
-          # Generate middleware wrapper
           let mwName = genSym(nskLet, "beforeMw")
           stmts.add quote do:
             let `mwName`: Middleware = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.closure.} =
               let emptyPp = RouteParams()
               let emptyQp = queryParamsView(req.path)
-              let checkFut = `beforeProcName`(req, emptyPp, emptyQp)
-              let resultFut = newCpsFuture[HttpResponseBuilder]()
-              checkFut.addCallback(proc() =
-                if checkFut.hasError():
-                  resultFut.fail(checkFut.getError())
-                else:
-                  let resp = checkFut.read()
-                  if resp.control == rcContinue or resp.statusCode == 0:
-                    # Continue to next handler
-                    let nextFut = next(req)
-                    nextFut.addCallback(proc() =
-                      if nextFut.hasError():
-                        resultFut.fail(nextFut.getError())
-                      else:
-                        resultFut.complete(nextFut.read())
-                    )
-                  else:
-                    # Short-circuit with this response
-                    resultFut.complete(resp)
-              )
-              return resultFut
+              let check = `beforeProcName`(req, emptyPp, emptyQp)
+              when declared(CpsPoll):
+                if check.future == nil:
+                  if check.value.control != rcContinue and check.value.statusCode != 0:
+                    return futureResponse(check)
+                  try: return next(req)
+                  except CatchableError as err: return failedFuture[HttpResponseBuilder](err)
+              return applyHook(req, futureResponse(check), next)
             `beforeMwSym`.add `mwName`
+            addBefore(`hooks`, `mwName`, `beforeProcName`)
+          if not mutable:
+            stmts.add quote do:
+              when declared(CpsPoll):
+                addMiddlewareEntry(`hooks`, `mwName`, enterHook(`beforeProcName`))
 
         of "after":
           # after: body → generates an after-middleware
@@ -1505,55 +1729,60 @@ macro router*(body: untyped): untyped =
 
           # The after proc takes req and resp, can modify resp, returns resp
           var bodyStmts = newStmtList()
-          bodyStmts.add newVarStmt(rwCtx.headersId, newCall(newNimNode(nnkBracketExpr).add(mkIdent("newSeq"), newNimNode(nnkPar).add(mkIdent("string"), mkIdent("string")))))
+          bodyStmts.add newVarStmt(rwCtx.headersId, emptyFields())
           addParserCacheLocals(bodyStmts, rewrittenBody, rwCtx)
           # Make statusCode, responseBody, responseHeaders available
           bodyStmts.add newNimNode(nnkLetSection).add(
             newIdentDefs(mkIdent("statusCode"), newEmptyNode(), newDotExpr(respId, mkIdent("statusCode"))))
           bodyStmts.add newNimNode(nnkLetSection).add(
             newIdentDefs(mkIdent("responseBody"), newEmptyNode(), newDotExpr(respId, mkIdent("body"))))
-          bodyStmts.add newNimNode(nnkLetSection).add(
-            newIdentDefs(mkIdent("responseHeaders"), newEmptyNode(), newDotExpr(respId, mkIdent("headers"))))
+          # Preserve the input future when the after hook falls through.
+          # Explicit responses, including an explicit pass, still replace it.
+          let direct = canRunDirect(rewrittenBody)
+          let untouched = genSym(nskParam, "unchanged")
+          var params = @[mkIdent("HttpResponseBuilder"),
+            newIdentDefs(reqId, mkIdent("HttpRequest")),
+            newIdentDefs(respId, mkIdent("HttpResponseBuilder"))]
+          var pragmas = newEmptyNode()
+          if direct:
+            params.add newIdentDefs(mkIdent("responseHeaders"),
+              parseExpr("seq[(string, string)]"))
+            params.add newIdentDefs(untouched, nnkVarTy.newTree(mkIdent("bool")))
+          else:
+            # A header snapshot needs its own sequence only if the hook
+            # can observe it. Preserve it across waits and later edits.
+            var fields = mkIdent("responseHeaders")
+            when declared(cpsIfUsed):
+              fields = nnkPragmaExpr.newTree(fields, nnkPragma.newTree(bindSym"cpsIfUsed"))
+            bodyStmts.add newNimNode(nnkLetSection).add(
+              newIdentDefs(fields, newEmptyNode(), newDotExpr(respId, mkIdent("headers"))))
+            when declared(CpsPoll):
+              params[2][^2] = nnkCommand.newTree(ident"sink", mkIdent("HttpResponseBuilder"))
+            params[0] = handlerResult()
+            pragmas = nnkPragma.newTree(mkIdent("cps"))
           if rewrittenBody.kind == nnkStmtList:
-            for child in rewrittenBody:
-              bodyStmts.add child
+            for child in rewrittenBody: bodyStmts.add child
           else:
             bodyStmts.add rewrittenBody
-          bodyStmts.add newNimNode(nnkReturnStmt).add(respId)
-
-          let afterProc = newProc(
-            name = afterProcName,
-            params = [
-              newNimNode(nnkBracketExpr).add(mkIdent("CpsFuture"), mkIdent("HttpResponseBuilder")),
-              newIdentDefs(reqId, mkIdent("HttpRequest")),
-              newIdentDefs(respId, mkIdent("HttpResponseBuilder"))
-            ],
-            body = bodyStmts,
-            pragmas = newNimNode(nnkPragma).add(mkIdent("cps"))
-          )
-          stmts.add afterProc
+          if direct: bodyStmts.add newAssignment(untouched, newLit(true))
+          else: bodyStmts.add nnkReturnStmt.newTree(respId)
+          stmts.add newProc(name = afterProcName, params = params,
+                            body = bodyStmts, pragmas = pragmas)
+          let actionType = if direct: bindSym"DirectAfter" else: bindSym"AfterAction"
 
           # Generate middleware wrapper
           let mwName = genSym(nskLet, "afterMw")
           stmts.add quote do:
             let `mwName`: Middleware = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.closure.} =
               let fut = next(req)
-              let resultFut = newCpsFuture[HttpResponseBuilder]()
-              fut.addCallback(proc() =
-                if fut.hasError():
-                  resultFut.fail(fut.getError())
-                else:
-                  let resp = fut.read()
-                  let afterFut = `afterProcName`(req, resp)
-                  afterFut.addCallback(proc() =
-                    if afterFut.hasError():
-                      resultFut.fail(afterFut.getError())
-                    else:
-                      resultFut.complete(afterFut.read())
-                  )
-              )
-              return resultFut
+              let apply: `actionType` = `afterProcName`
+              return applyHook(req, fut, apply)
             `afterMwSym`.add `mwName`
+            addAfter(`hooks`, `mwName`, `afterProcName`)
+          if not mutable:
+            stmts.add quote do:
+              when declared(CpsPoll):
+                addMiddlewareEntry(`hooks`, `mwName`, leaveHook(`actionType`(`afterProcName`)))
 
         of "cors":
           # cors block: parse settings and generate corsMiddleware call
@@ -1775,21 +2004,18 @@ macro router*(body: untyped): untyped =
           if stmt.len == 2 or stmt.len == 3:
             let healthPathNode = stmt[1]
             let healthPathSym = emitRoutePathConst(stmts, prefix, healthPathNode, "GET")
+            remember(newLit("GET"), healthPathSym)
             let healthBody = if stmt.len >= 3: stmt[2] else: newStrLitNode("OK")
             let handlerName = genSym(nskProc, "healthCheck_" & $routeIdx)
             inc routeIdx
+            stmts.add builtInRoute(handlerName, healthBody, "text/plain")
             stmts.add quote do:
-              proc `handlerName`(req: HttpRequest, pathParams: RouteParams,
-                                  queryParams: RouteParams): CpsFuture[HttpResponseBuilder] {.closure.} =
-                let fut = newCpsFuture[HttpResponseBuilder]()
-                fut.complete(newResponse(200, `healthBody`, @[("Content-Type", "text/plain")]))
-                return fut
               `routesSym`.add RouteEntry(
                 meth: "GET",
-                segments: parsePath(`healthPathSym`),
-                handler: `handlerName`,
+                segments: `healthPathSym`,
                 middlewares: `globalMwSym` & `groupMwSym`
               )
+              `routesSym`[^1].installRoute(`handlerName`)
           else:
             error("healthCheck expects: healthCheck <path>[, <body>]", stmt)
 
@@ -1816,7 +2042,10 @@ macro router*(body: untyped): untyped =
             inc routeIdx
             let patternSym = emitRoutePathConst(stmts, prefix, patternNode, "route")
 
-            stmts.add buildHandlerProc(handlerName, rewrittenBody, rwCtx)
+            let direct = if not mutable and declared(CpsPoll) and canRunDirect(rewrittenBody):
+                           genSym(nskProc, "reply")
+                         else: nil
+            stmts.add buildHandlerProc(handlerName, rewrittenBody, rwCtx, direct)
 
             for i in 0 ..< methodsNode.len:
               let methodNode = methodsNode[i]
@@ -1830,13 +2059,14 @@ macro router*(body: untyped): untyped =
                 error("Unsupported HTTP method in route [...]: " & methodNode.strVal, methodNode)
                 continue
               let methodLit = newStrLitNode(methodName)
+              remember(methodLit, patternSym, if direct == nil: handlerName else: direct)
               stmts.add quote do:
                 `routesSym`.add RouteEntry(
                   meth: `methodLit`,
-                  segments: parsePath(`patternSym`),
-                  handler: `handlerName`,
+                  segments: `patternSym`,
                   middlewares: `globalMwSym` & `groupMwSym`
                 )
+                `routesSym`[^1].installRoute(`handlerName`)
           else:
             error("route expects at least a method list and path", stmt)
 
@@ -1857,6 +2087,9 @@ macro router*(body: untyped): untyped =
               error("trailingSlash expects: redirect, strip, or ignore", stmt)
 
         of "mount":
+          # A mounted router or handler can introduce patterns and
+          # change route positions at run time.
+          fixed = false
           # mount "/prefix", someRouter
           # mount "/prefix", someHandler
           if stmt.len == 3:
@@ -1940,9 +2173,10 @@ macro router*(body: untyped): untyped =
 
           let methodLit = newStrLitNode(streamMethod)
           let routePathSym = emitRoutePathConst(stmts, prefix, patternNode, streamMethod)
+          remember(methodLit, routePathSym)
 
           var handlerBodyStmts = newStmtList()
-          handlerBodyStmts.add newVarStmt(rwCtx.headersId, newCall(newNimNode(nnkBracketExpr).add(mkIdent("newSeq"), newNimNode(nnkPar).add(mkIdent("string"), mkIdent("string")))))
+          handlerBodyStmts.add newVarStmt(rwCtx.headersId, emptyFields())
           addParserCacheLocals(handlerBodyStmts, rewrittenBody, rwCtx)
           # Initialize chunked writer: let streamWriter = await initChunked(req.stream, 200, dslHeaders)
           handlerBodyStmts.add newNimNode(nnkLetSection).add(
@@ -1983,7 +2217,7 @@ macro router*(body: untyped): untyped =
           stmts.add quote do:
             `routesSym`.add RouteEntry(
               meth: `methodLit`,
-              segments: parsePath(`routePathSym`),
+              segments: `routePathSym`,
               handler: `handlerName`,
               middlewares: `globalMwSym` & `groupMwSym`
             )
@@ -2072,37 +2306,21 @@ macro router*(body: untyped): untyped =
 
   # Generate OpenAPI spec and register /openapi.json endpoint
   if generateOpenApi:
+    let specPath = emitRoutePathConst(stmts, "", newStrLitNode("/openapi.json"), "GET")
+    remember(newLit("GET"), specPath)
     let specJson = generateOpenApiJson(apiSpecs, apiTitle, apiVersion, apiDescription)
     let specLit = newStrLitNode(specJson)
     let specHandlerName = genSym(nskProc, "openapiHandler")
-    if openApiPublic:
-      stmts.add quote do:
-        proc `specHandlerName`(req: HttpRequest, pathParams: RouteParams,
-                                queryParams: RouteParams): CpsFuture[HttpResponseBuilder] {.closure.} =
-          let fut = newCpsFuture[HttpResponseBuilder]()
-          fut.complete(newResponse(200, `specLit`, @[("Content-Type", "application/json")]))
-          return fut
-        `routesSym`.add RouteEntry(
-          meth: "GET",
-          segments: parsePath("/openapi.json"),
-          handler: `specHandlerName`,
-          middlewares: @[],
-          compiledMiddlewares: @[],
-          hasCompiledMiddlewares: true
-        )
-    else:
-      stmts.add quote do:
-        proc `specHandlerName`(req: HttpRequest, pathParams: RouteParams,
-                                queryParams: RouteParams): CpsFuture[HttpResponseBuilder] {.closure.} =
-          let fut = newCpsFuture[HttpResponseBuilder]()
-          fut.complete(newResponse(200, `specLit`, @[("Content-Type", "application/json")]))
-          return fut
-        `routesSym`.add RouteEntry(
-          meth: "GET",
-          segments: parsePath("/openapi.json"),
-          handler: `specHandlerName`,
-          middlewares: `globalMwSym`
-        )
+    stmts.add builtInRoute(specHandlerName, specLit, "application/json")
+    let skip = newLit(openApiPublic)
+    stmts.add quote do:
+      `routesSym`.add RouteEntry(
+        meth: "GET",
+        segments: `specPath`,
+        middlewares: (if `skip`: @[] else: `globalMwSym`),
+        hasCompiledMiddlewares: `skip`
+      )
+      `routesSym`[^1].installRoute(`specHandlerName`)
 
   # Precompute per-route middleware composition once at router build time.
   stmts.add quote do:
@@ -2117,7 +2335,7 @@ macro router*(body: untyped): untyped =
   let templateRendererNode = if templateRendererExpr != nil: templateRendererExpr else: newNilLit()
 
   # Build Router construction
-  var routerConstruction = quote do:
+  stmts.add quote do:
     let `routerSym` = Router(
       routes: `routesSym`,
       globalMiddlewares: `globalMwSym`,
@@ -2129,90 +2347,28 @@ macro router*(body: untyped): untyped =
       templateRenderer: `templateRendererNode`
     )
 
-  # Wire notFoundHandler if present
   if notFoundNode != nil:
-    let nfSym = notFoundNode
-    routerConstruction = quote do:
-      let `routerSym` = Router(
-        routes: `routesSym`,
-        globalMiddlewares: `globalMwSym`,
-        beforeMiddlewares: `beforeMwSym`,
-        afterMiddlewares: `afterMwSym`,
-        trailingSlash: `trailingSlashSym`,
-        methodOverrideEnabled: `methodOverrideSym`,
-        appState: `appStateNode`,
-        templateRenderer: `templateRendererNode`,
-        notFoundHandler: proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
-          let emptyPp = RouteParams()
-          let emptyQp = RouteParams()
-          `nfSym`(req, emptyPp, emptyQp)
-      )
-
-  # Wire errorHandler if present
+    stmts.add quote do:
+      installNotFound(`routerSym`, `notFoundNode`)
   if errorHandlerNode != nil:
-    let ehSym = errorHandlerNode
-    if notFoundNode != nil:
-      let nfSym = notFoundNode
-      routerConstruction = quote do:
-        let `routerSym` = Router(
-          routes: `routesSym`,
-          globalMiddlewares: `globalMwSym`,
-          beforeMiddlewares: `beforeMwSym`,
-          afterMiddlewares: `afterMwSym`,
-          trailingSlash: `trailingSlashSym`,
-          methodOverrideEnabled: `methodOverrideSym`,
-          appState: `appStateNode`,
-          templateRenderer: `templateRendererNode`,
-          notFoundHandler: proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
-            let emptyPp = RouteParams()
-            let emptyQp = RouteParams()
-            `nfSym`(req, emptyPp, emptyQp),
-          errorHandler: proc(req: HttpRequest, err: ref CatchableError): CpsFuture[HttpResponseBuilder] {.closure.} =
-            let emptyPp = RouteParams()
-            let emptyQp = RouteParams()
-            `ehSym`(req, err, emptyPp, emptyQp)
-        )
-    else:
-      routerConstruction = quote do:
-        let `routerSym` = Router(
-          routes: `routesSym`,
-          globalMiddlewares: `globalMwSym`,
-          beforeMiddlewares: `beforeMwSym`,
-          afterMiddlewares: `afterMwSym`,
-          trailingSlash: `trailingSlashSym`,
-          methodOverrideEnabled: `methodOverrideSym`,
-          appState: `appStateNode`,
-          templateRenderer: `templateRendererNode`,
-          errorHandler: proc(req: HttpRequest, err: ref CatchableError): CpsFuture[HttpResponseBuilder] {.closure.} =
-            let emptyPp = RouteParams()
-            let emptyQp = RouteParams()
-            `ehSym`(req, err, emptyPp, emptyQp)
-        )
-
-  stmts.add routerConstruction
+    stmts.add quote do:
+      installErrorHandler(`routerSym`, `errorHandlerNode`)
 
   stmts.add quote do:
-    toHandler(`routerSym`)
-
+    installHooks(`routerSym`, `hooks`)
+  if mutable:
+    stmts.add routerSym
+  elif fixed and patterns.len > 0:
+    stmts.add newCall(bindSym"fixedHandler", routerSym,
+                      nnkPrefix.newTree(ident"@", patterns), actions)
+  else:
+    stmts.add newCall(bindSym"toHandler", routerSym)
   result = newBlockStmt(stmts)
 
+macro router*(body: untyped): untyped =
+  ## Define routes using the DSL and return an HttpHandler.
+  buildRouter(body, false)
+
 macro routerObj*(body: untyped): untyped =
-  ## Define routes using the DSL and return a Router object.
-  ## Useful when callers need route introspection, mounting, or manual composition.
-  result = getAst(router(body))
-
-  var stmtList: NimNode = nil
-  if result.kind == nnkBlockStmt and result.len >= 2 and result[^1].kind == nnkStmtList:
-    stmtList = result[^1]
-  elif result.kind == nnkStmtList:
-    stmtList = result
-
-  if stmtList.isNil or stmtList.len == 0:
-    error("internal error: unexpected routerObj expansion shape", body)
-
-  let tail = stmtList[^1]
-  if tail.kind == nnkCall and tail.len == 2 and
-      tail[0].kind in {nnkIdent, nnkSym} and $tail[0] == "toHandler":
-    stmtList[^1] = tail[1]
-  else:
-    error("internal error: routerObj could not rewrite router expansion tail", tail)
+  ## Return a mutable Router for introspection, mounting or manual composition.
+  buildRouter(body, true)

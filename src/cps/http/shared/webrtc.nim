@@ -88,9 +88,24 @@ proc deliverRead(s: WebRtcStream) =
   let pending = move(s.readWaiter)
   if s.failure.len != 0:
     pending.fail(newException(WebRtcError, s.failure))
-  elif pending.tryClaimHandoff():
+    return
+  when declared(tryClaimHandoff):
     # A timed-out read must never consume the next bytes.
-    pending.completeHandoff(s.consume(s.readSize))
+    if pending.tryClaimHandoff():
+      pending.completeHandoff(s.consume(s.readSize))
+  else:
+    # On runtime 2.0.2 complete() arbitrates against cancellation itself.
+    # Commit the read before any synchronous success callback can reenter.
+    # Restore the bytes if cancellation won, even if it is still publishing.
+    if pending.finished: return
+    let data = s.consume(s.readSize)
+    pending.complete(data)
+    if data.len != 0 and (not pending.finished or pending.isCancelled):
+      if s.consumed > 0:
+        s.incoming[0] = s.incoming[0][s.consumed..^1]
+        s.consumed = 0
+      s.available += data.len
+      s.incoming.addFirst(data)
 
 proc failSetup(s: WebRtcStream, reason: string) =
   let local = move(s.localWaiter)
@@ -143,7 +158,7 @@ proc endSession(s: WebRtcStream, failure = "") =
 proc watchSetup[F: CpsFuture[string] | CpsVoidFuture](s: WebRtcStream, f: F) =
   # A caller's shorter timeout cancels the setup future. Do not retain the
   # ICE sockets and certificate for the rest of the session deadline.
-  f.addFailureCallback(proc() =
+  f.addCallback(proc() =
     if f.isCancelled:
       s.onReactor(proc() =
         let current = when F is CpsVoidFuture: s.openWaiter == f
@@ -153,7 +168,7 @@ proc watchSetup[F: CpsFuture[string] | CpsVoidFuture](s: WebRtcStream, f: F) =
   )
 
 proc watchPartialWrite(s: WebRtcStream, f: CpsVoidFuture) =
-  f.addFailureCallback(proc() =
+  let cancelled = proc() =
     if f.isCancelled:
       s.onReactor(proc() =
         # A partial SCTP message sequence cannot be withdrawn. Do not let a
@@ -164,7 +179,12 @@ proc watchPartialWrite(s: WebRtcStream, f: CpsVoidFuture) =
             s.writeWaiter = nil
             reset(s.writeData)
       )
-  )
+  # Avoid dispatching a callback on every successful write on runtimes
+  # that provide the failure-only hook. Both paths check cancellation.
+  when declared(addFailureCallback):
+    f.addFailureCallback(cancelled)
+  else:
+    f.addCallback(cancelled)
 
 proc drive(s: WebRtcStream, data = "", timerExpired = false)
 
@@ -300,8 +320,13 @@ proc pump(s: WebRtcStream, data: string, timerExpired: bool) =
       let pending = move(s.writeWaiter)
       reset(s.writeData)
       s.writePos = 0
-      if pending.tryClaimHandoff(): pending.completeHandoff()
-      else: s.endSession("WebRTC write cancelled")
+      when declared(tryClaimHandoff):
+        if pending.tryClaimHandoff(): pending.completeHandoff()
+        else: s.endSession("WebRTC write cancelled")
+      else:
+        pending.complete()
+        if not pending.finished or pending.isCancelled:
+          s.endSession("WebRTC write cancelled")
     s.deliverRead()
 
 proc drive(s: WebRtcStream, data = "", timerExpired = false) =

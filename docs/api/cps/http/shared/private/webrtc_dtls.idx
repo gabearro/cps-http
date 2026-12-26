@@ -1,0 +1,14 @@
+nimTitle	webrtc_dtls	cps/http/shared/private/webrtc_dtls.html	module cps/http/shared/private/webrtc_dtls		0
+nim	WebRtcDtlsError	cps/http/shared/private/webrtc_dtls.html#WebRtcDtlsError	object WebRtcDtlsError		9
+nim	WebRtcDtls	cps/http/shared/private/webrtc_dtls.html#WebRtcDtls	type WebRtcDtls		24
+nim	close	cps/http/shared/private/webrtc_dtls.html#close,WebRtcDtls	proc close(d: WebRtcDtls)		115
+nim	connected	cps/http/shared/private/webrtc_dtls.html#connected,WebRtcDtls	proc connected(d: WebRtcDtls): bool		123
+nim	closed	cps/http/shared/private/webrtc_dtls.html#closed,WebRtcDtls	proc closed(d: WebRtcDtls): bool		127
+nim	maxPlaintext	cps/http/shared/private/webrtc_dtls.html#maxPlaintext,WebRtcDtls	proc maxPlaintext(d: WebRtcDtls): int		131
+nim	fingerprint	cps/http/shared/private/webrtc_dtls.html#fingerprint,WebRtcDtls	proc fingerprint(d: WebRtcDtls): string		135
+nim	newWebRtcDtls	cps/http/shared/private/webrtc_dtls.html#newWebRtcDtls,int	proc newWebRtcDtls(mtu: int = 1200): WebRtcDtls		250
+nim	start	cps/http/shared/private/webrtc_dtls.html#start,WebRtcDtls,string,bool	proc start(d: WebRtcDtls; remoteFingerprint: string; isClient: bool): seq[string]		309
+nim	tick	cps/http/shared/private/webrtc_dtls.html#tick,WebRtcDtls	proc tick(d: WebRtcDtls): seq[string]		320
+nim	shutdown	cps/http/shared/private/webrtc_dtls.html#shutdown,WebRtcDtls	proc shutdown(d: WebRtcDtls): seq[string]		328
+nim	receive	cps/http/shared/private/webrtc_dtls.html#receive,WebRtcDtls,string	proc receive(d: WebRtcDtls; datagram: string): tuple[outgoing: seq[string],\n    plaintext: seq[string]]		337
+nim	send	cps/http/shared/private/webrtc_dtls.html#send,WebRtcDtls,string	proc send(d: WebRtcDtls; plaintext: string): seq[string]		369

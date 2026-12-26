@@ -37,7 +37,7 @@ WebTransport, and connection state.
 ## Install
 
 ```sh
-nimble install https://github.com/gabearro/cps-http@#v1.0.2
+nimble install https://github.com/gabearro/cps-http@2.1.0
 ```
 
 ## HTTPS client
@@ -182,10 +182,12 @@ APIs, ownership, protocol state, or execution behavior.
 
 ```sh
 nimble install -d -y
+nimble setup -y
 nimble checkDocs
 nimble docs
 nimble test
 nimble testMms
+nimble testWebRtc
 ```
 
 The library supports ARC, ORC, and AtomicARC. `nimble testMms` runs the
@@ -197,6 +199,15 @@ same supported surface under all three memory managers.
 The suite covers compression, the DSL, HTTP/1.1 and HTTP/2 server behavior,
 TLS, and WebSocket hardening. Protocol-specific interop tests remain
 standalone so they can bring their own Python or browser dependencies.
+
+To run the bidirectional WebSocket tests, install `websockets==15.0.1` in
+a Python 3 virtual environment, activate it, and run
+`nim c -r --mm:atomicArc --threads:on tests/http/test_ws.nim`.
+
+The HTTP/3 transport timeout tests use live QUIC handshakes on loopback.
+Build the pinned BoringSSL libraries with `bash scripts/build_boringssl.sh`
+and run `nim c -r --mm:atomicArc -d:useBoringSSL tests/http/test_http3_client_timeout.nim`.
+The tests use the `openssl` command to generate a temporary local certificate.
 
 ## License
 

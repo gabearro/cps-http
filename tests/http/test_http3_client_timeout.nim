@@ -1,4 +1,6 @@
 ## HTTP/3 client transport timeout behavior tests.
+## Build the pinned BoringSSL libraries, then run with -d:useBoringSSL for
+## the loopback QUIC handshakes. See the README for the full command.
 
 import cps/runtime
 import cps/transform
@@ -11,7 +13,8 @@ import cps/quic/endpoint as quic_endpoint
 import cps/quic/connection as quic_connection
 import cps/quic/streams as quic_streams
 import cps/quic/varint
-import ../quic/interop_helpers
+from cps/io/udp import localPort
+import ./http3_fixture
 import std/[times, strutils, tables]
 
 proc runLoopUntilFinished[T](f: CpsFuture[T], maxTicks: int = 20_000) =
@@ -139,7 +142,7 @@ block testInvalidRequestValidationDoesNotLeakRequestStreams:
     onStreamReadable = onStreamReadable
   )
   endpoint.start()
-  let serverPort = getUdpBoundPort(endpoint.dispatcher.socket)
+  let serverPort = endpoint.dispatcher.socket.localPort()
 
   var clientCfg = quic_endpoint.defaultQuicEndpointConfig()
   clientCfg.tlsVerifyPeer = false
@@ -222,7 +225,7 @@ block testTransportRejectsResponseStreamWithoutHeaders:
     onStreamReadable = onStreamReadable
   )
   endpoint.start()
-  let serverPort = getUdpBoundPort(endpoint.dispatcher.socket)
+  let serverPort = endpoint.dispatcher.socket.localPort()
 
   var clientCfg = quic_endpoint.defaultQuicEndpointConfig()
   clientCfg.tlsVerifyPeer = false
@@ -325,7 +328,7 @@ block testTransportRejectsTruncatedBlockedResponseAfterUnblock:
     onStreamReadable = onStreamReadable
   )
   endpoint.start()
-  let serverPort = getUdpBoundPort(endpoint.dispatcher.socket)
+  let serverPort = endpoint.dispatcher.socket.localPort()
 
   var clientCfg = quic_endpoint.defaultQuicEndpointConfig()
   clientCfg.tlsVerifyPeer = false
@@ -416,7 +419,7 @@ block testTimedOutRequestDoesNotPoisonTransportOnLateResponse:
     onStreamReadable = onStreamReadable
   )
   endpoint.start()
-  let serverPort = getUdpBoundPort(endpoint.dispatcher.socket)
+  let serverPort = endpoint.dispatcher.socket.localPort()
 
   var clientCfg = quic_endpoint.defaultQuicEndpointConfig()
   clientCfg.tlsVerifyPeer = false

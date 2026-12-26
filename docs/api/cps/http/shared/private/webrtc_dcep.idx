@@ -1,0 +1,8 @@
+nimTitle	webrtc_dcep	cps/http/shared/private/webrtc_dcep.html	module cps/http/shared/private/webrtc_dcep		0
+nim	DcepPpid	cps/http/shared/private/webrtc_dcep.html#DcepPpid	const DcepPpid		7
+nim	BinaryPpid	cps/http/shared/private/webrtc_dcep.html#BinaryPpid	const BinaryPpid		8
+nim	DcepAck	cps/http/shared/private/webrtc_dcep.html#DcepAck	const DcepAck		9
+nim	dcepStreamId	cps/http/shared/private/webrtc_dcep.html#dcepStreamId,bool	proc dcepStreamId(dtlsClient: bool): uint16		11
+nim	checkLabel	cps/http/shared/private/webrtc_dcep.html#checkLabel,string	proc checkLabel(label: string)		15
+nim	encodeDcepOpen	cps/http/shared/private/webrtc_dcep.html#encodeDcepOpen,string	proc encodeDcepOpen(label: string): string		20
+nim	decodeDcepOpen	cps/http/shared/private/webrtc_dcep.html#decodeDcepOpen,string,uint16,bool	proc decodeDcepOpen(message: string; streamId: uint16; localDtlsClient: bool): tuple[\n    label, protocol: string]		29

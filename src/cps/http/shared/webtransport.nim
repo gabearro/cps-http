@@ -3,6 +3,7 @@
 import std/strutils
 import cps/quic/varint
 import ./qpack
+import ./private/incoming_queue
 
 const
   WebTransportProtocolToken* = "webtransport"
@@ -190,34 +191,13 @@ proc popOutgoingDatagrams*(session: WebTransportSession): seq[seq[byte]] =
   ## Drain the WebTransport datagrams waiting for transmission.
   if session.isNil:
     return @[]
-  result = session.outgoingDatagrams
-  session.outgoingDatagrams = @[]
+  result = move(session.outgoingDatagrams)
 
 proc recvDatagram*(session: WebTransportSession): seq[byte] =
   ## Receive datagram from the active transport.
   if session.isNil or session.incomingDatagrams.len == 0:
     return @[]
-  result = session.incomingDatagrams[0]
-  if result.len > 0:
-    session.incomingDatagramBytes = max(0, session.incomingDatagramBytes - result.len)
-  if session.incomingDatagrams.len == 1:
-    session.incomingDatagrams.setLen(0)
-  else:
-    session.incomingDatagrams = session.incomingDatagrams[1 .. ^1]
-
-proc enforceIncomingDatagramLimits(session: WebTransportSession) =
-  if session.isNil:
-    return
-  while session.incomingDatagrams.len > 0 and
-      ((session.maxIncomingDatagrams > 0 and session.incomingDatagrams.len > session.maxIncomingDatagrams) or
-       (session.maxIncomingDatagramBytes > 0 and session.incomingDatagramBytes > session.maxIncomingDatagramBytes)):
-    let dropped = session.incomingDatagrams[0].len
-    if session.incomingDatagrams.len == 1:
-      session.incomingDatagrams.setLen(0)
-    else:
-      session.incomingDatagrams = session.incomingDatagrams[1 .. ^1]
-    if dropped > 0:
-      session.incomingDatagramBytes = max(0, session.incomingDatagramBytes - dropped)
+  result = takeIncoming(session.incomingDatagrams, session.incomingDatagramBytes)
 
 proc ingestDatagram*(session: WebTransportSession, payload: openArray[byte]) =
   ## Parse and queue an incoming protocol datagram.
@@ -227,7 +207,8 @@ proc ingestDatagram*(session: WebTransportSession, payload: openArray[byte]) =
     return
   session.incomingDatagrams.add @payload
   session.incomingDatagramBytes += payload.len
-  session.enforceIncomingDatagramLimits()
+  trimIncoming(session.incomingDatagrams, session.incomingDatagramBytes,
+               session.maxIncomingDatagrams, session.maxIncomingDatagramBytes)
 
 ## Close session and release its owned resources.
 proc closeSession*(session: WebTransportSession,

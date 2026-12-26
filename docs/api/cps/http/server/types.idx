@@ -1,90 +1,106 @@
 nimTitle	types	cps/http/server/types.html	module cps/http/server/types		0
-nim	ByteView	cps/http/server/types.html#ByteView	object ByteView		18
-nim	HttpHeaderView	cps/http/server/types.html#HttpHeaderView	tuple HttpHeaderView		24
-nim	HttpHeadersView	cps/http/server/types.html#HttpHeadersView	object HttpHeadersView		29
-nim	rcNone	cps/http/server/types.html#rcNone	ResponseControl.rcNone		50
-nim	rcPassRoute	cps/http/server/types.html#rcPassRoute	ResponseControl.rcPassRoute		50
-nim	rcContinue	cps/http/server/types.html#rcContinue	ResponseControl.rcContinue		50
-nim	rcHandled	cps/http/server/types.html#rcHandled	ResponseControl.rcHandled		50
-nim	ResponseControl	cps/http/server/types.html#ResponseControl	enum ResponseControl		50
-nim	TemplateRenderer	cps/http/server/types.html#TemplateRenderer	type TemplateRenderer		56
-nim	HttpRequest	cps/http/server/types.html#HttpRequest	object HttpRequest		58
-nim	HttpResponseBuilder	cps/http/server/types.html#HttpResponseBuilder	object HttpResponseBuilder		80
-nim	HttpHandler	cps/http/server/types.html#HttpHandler	type HttpHandler		89
-nim	HttpServerConfig	cps/http/server/types.html#HttpServerConfig	object HttpServerConfig		91
-nim	HttpServer	cps/http/server/types.html#HttpServer	type HttpServer		126
-nim	view	cps/http/server/types.html#view,openArray[char]	proc view(s: openArray[char]): ByteView		138
-nim	view	cps/http/server/types.html#view,openArray[byte]	proc view(bytes: openArray[byte]): ByteView		143
-nim	view	cps/http/server/types.html#view,ptr.UncheckedArray[char],int	proc view(data: ptr UncheckedArray[char]; len: int): ByteView		150
-nim	view	cps/http/server/types.html#view,ptr.UncheckedArray[char],int,int	proc view(data: ptr UncheckedArray[char]; start, len: int): ByteView		155
-nim	toString	cps/http/server/types.html#toString,ByteView	proc toString(v: ByteView): string		163
-nim	`$`	cps/http/server/types.html#$,ByteView	proc `$`(v: ByteView): string		169
-nim	`%`	cps/http/server/types.html#%,ByteView	proc `%`(v: ByteView): JsonNode		173
-nim	`&`	cps/http/server/types.html#&,ByteView,string	proc `&`(a: ByteView; b: string): string		177
-nim	`&`	cps/http/server/types.html#&,string,ByteView	proc `&`(a: string; b: ByteView): string		183
-nim	setMethod	cps/http/server/types.html#setMethod,HttpRequest,sinkstring	proc setMethod(req: var HttpRequest; value: sink string)		189
-nim	setBodyStorage	cps/http/server/types.html#setBodyStorage,HttpRequest,sinkstring	proc setBodyStorage(req: var HttpRequest; value: sink string)		195
-nim	sharedHeaders	cps/http/server/types.html#sharedHeaders,openArray[]	proc sharedHeaders(pairs: openArray[(string, string)]): HttpHeadersView		202
-nim	newOwnedRequest	cps/http/server/types.html#newOwnedRequest,string,string,seq[],string,string,string,string	proc newOwnedRequest(meth, path: string; headers: seq[(string, string)] = @[];\n                body: string = ""; httpVersion: string = "HTTP/1.1";\n                authority: string = ""; scheme: string = ""): HttpRequest		204
-nim	`[]`	cps/http/server/types.html#[],ByteView,int	proc `[]`(v: ByteView; i: int): char		230
-nim	`[]`	cps/http/server/types.html#[],ByteView,BackwardsIndex	proc `[]`(v: ByteView; i: BackwardsIndex): char		234
-nim	`[]`	cps/http/server/types.html#[],ByteView,HSlice[int,int]	proc `[]`(v: ByteView; slice: HSlice[int, int]): ByteView		238
-nim	`[]`	cps/http/server/types.html#[],ByteView,HSlice[int,BackwardsIndex]	proc `[]`(v: ByteView; slice: HSlice[int, BackwardsIndex]): ByteView		245
-nim	items	cps/http/server/types.html#items.i,ByteView	iterator items(v: ByteView): char		253
-nim	pairs	cps/http/server/types.html#pairs.i,ByteView	iterator pairs(v: ByteView): (int, char)		258
-nim	`==`	cps/http/server/types.html#==,ByteView,ByteView	proc `==`(a, b: ByteView): bool		263
-nim	`==`	cps/http/server/types.html#==,ByteView,string	proc `==`(a: ByteView; b: string): bool		270
-nim	`==`	cps/http/server/types.html#==,string,ByteView	proc `==`(a: string; b: ByteView): bool		277
-nim	`!=`	cps/http/server/types.html#!=,ByteView,string	proc `!=`(a: ByteView; b: string): bool		280
-nim	`!=`	cps/http/server/types.html#!=,string,ByteView	proc `!=`(a: string; b: ByteView): bool		283
-nim	cmpIgnoreCase	cps/http/server/types.html#cmpIgnoreCase,ByteView,string	proc cmpIgnoreCase(a: ByteView; b: string): int		287
-nim	eqCaseInsensitive	cps/http/server/types.html#eqCaseInsensitive,ByteView,string	proc eqCaseInsensitive(a: ByteView; b: string): bool		297
-nim	eqCaseInsensitive	cps/http/server/types.html#eqCaseInsensitive,ByteView,ByteView	proc eqCaseInsensitive(a, b: ByteView): bool		301
-nim	startsWith	cps/http/server/types.html#startsWith,ByteView,string	proc startsWith(v: ByteView; prefix: string): bool		308
-nim	find	cps/http/server/types.html#find,ByteView,char,int	proc find(v: ByteView; needle: char; start = 0): int		315
-nim	find	cps/http/server/types.html#find,ByteView,string,int	proc find(v: ByteView; needle: string; start = 0): int		327
-nim	contains	cps/http/server/types.html#contains,ByteView,string	proc contains(v: ByteView; needle: string): bool		341
-nim	hash	cps/http/server/types.html#hash,ByteView	proc hash(v: ByteView): Hash		345
-nim	rawHttp1Headers	cps/http/server/types.html#rawHttp1Headers,ByteView,int	proc rawHttp1Headers(raw: ByteView; count: int): HttpHeadersView		352
-nim	len	cps/http/server/types.html#len,HttpHeadersView	proc len(headers: HttpHeadersView): int		370
-nim	items	cps/http/server/types.html#items.i,HttpHeadersView	iterator items(headers: HttpHeadersView): HttpHeaderView		376
-nim	`[]`	cps/http/server/types.html#[],HttpHeadersView,int	proc `[]`(headers: HttpHeadersView; index: int): HttpHeaderView		405
-nim	clearBody	cps/http/server/types.html#clearBody,HttpResponseBuilder	proc clearBody(resp: var HttpResponseBuilder)		413
-nim	setBody	cps/http/server/types.html#setBody,HttpResponseBuilder,sinkstring	proc setBody(resp: var HttpResponseBuilder; body: sink string)		418
-nim	newResponse	cps/http/server/types.html#newResponse,int,sinkstring,seq[]	proc newResponse(statusCode: int; body: sink string = "";\n            headers: seq[(string, string)] = @[]): HttpResponseBuilder		429
-nim	newResponse	cps/http/server/types.html#newResponse,int,ByteView,seq[]	proc newResponse(statusCode: int; body: ByteView;\n            headers: seq[(string, string)] = @[]): HttpResponseBuilder		436
-nim	passRouteResponse	cps/http/server/types.html#passRouteResponse,seq[]	proc passRouteResponse(headers: seq[(string, string)] = @[]): HttpResponseBuilder		445
-nim	continueResponse	cps/http/server/types.html#continueResponse	proc continueResponse(): HttpResponseBuilder		454
-nim	handledResponse	cps/http/server/types.html#handledResponse	proc handledResponse(): HttpResponseBuilder		463
-nim	eqCaseInsensitive	cps/http/server/types.html#eqCaseInsensitive,string,string	proc eqCaseInsensitive(a, b: string): bool		472
-nim	ensureContext	cps/http/server/types.html#ensureContext,HttpRequest	proc ensureContext(req: var HttpRequest)		479
-nim	getHeader	cps/http/server/types.html#getHeader,HttpRequest,string	proc getHeader(req: HttpRequest; name: string): ByteView		484
-nim	getResponseHeader	cps/http/server/types.html#getResponseHeader,HttpResponseBuilder,string	proc getResponseHeader(resp: HttpResponseBuilder; name: string): string		499
-nim	isValidHeaderName	cps/http/server/types.html#isValidHeaderName,string	proc isValidHeaderName(name: string): bool		509
-nim	isValidHeaderName	cps/http/server/types.html#isValidHeaderName,ByteView	proc isValidHeaderName(name: ByteView): bool		518
-nim	isValidLowercaseHeaderName	cps/http/server/types.html#isValidLowercaseHeaderName,string	proc isValidLowercaseHeaderName(name: string): bool		525
-nim	isValidHeaderValue	cps/http/server/types.html#isValidHeaderValue,string	proc isValidHeaderValue(value: string): bool		534
-nim	isValidHeaderValue	cps/http/server/types.html#isValidHeaderValue,ByteView	proc isValidHeaderValue(value: ByteView): bool		547
-nim	validateHeaderPair	cps/http/server/types.html#validateHeaderPair,ByteView,ByteView	proc validateHeaderPair(name, value: ByteView): bool		555
-nim	validateHeaderPair	cps/http/server/types.html#validateHeaderPair,string,string	proc validateHeaderPair(name, value: string): bool		559
-nim	validateResponseHeaders	cps/http/server/types.html#validateResponseHeaders,seq[]	proc validateResponseHeaders(headers: seq[(string, string)]): bool		563
-nim	isTrustedProxyAddress	cps/http/server/types.html#isTrustedProxyAddress,string,seq[string]	proc isTrustedProxyAddress(ip: string; cidrs: seq[string]): bool		617
-nim	statusMessage	cps/http/server/types.html#statusMessage,int	proc statusMessage(code: int): string		628
-nim	newHttpServer	cps/http/server/types.html#newHttpServer,HttpHandler,string,int,bool,string,string,bool,bool,int,bool,bool,bool,int,uint64,uint64,uint64,uint64,uint64,uint64,int,bool,int,bool,int,int,int,int,int,int,int,int,int,seq[string],bool	proc newHttpServer(handler: HttpHandler; host: string = "127.0.0.1"; port: int = 0;\n              useTls: bool = false; certFile: string = ""; keyFile: string = "";\n              enableHttp2: bool = true; enableHttp3: bool = false;\n              quicIdleTimeoutMs: int = 30000; quicUseRetry: bool = true;\n              quicEnableMigration: bool = true; quicEnableDatagram: bool = true;\n              quicMaxDatagramFrameSize: int = 1200;\n              quicInitialMaxData: uint64 = 1048576'u64;\n              quicInitialMaxStreamDataBidiLocal: uint64 = 262144'u64;\n              quicInitialMaxStreamDataBidiRemote: uint64 = 262144'u64;\n              quicInitialMaxStreamDataUni: uint64 = 262144'u64;\n              quicInitialMaxStreamsBidi: uint64 = 100'u64;\n              quicInitialMaxStreamsUni: uint64 = 100'u64;\n              maxConnections: int = 1000; reusePort: bool = false;\n              deferAcceptSeconds: int = 1; tcpNoDelay: bool = true;\n              initialReadBufferBytes: int = 2048;\n              maxRequestBodySize: int = 10240 * 1024;\n              readTimeoutMs: int = 30000; maxRequestLineSize: int = 8 * 1024;\n              maxHeaderLineSize: int = 8 * 1024;\n              maxHeaderBytes: int = 64 * 1024; maxHeaderCount: int = 100;\n              maxWsFrameBytes: int = 1024 * 1024;\n              maxWsMessageBytes: int = 16384 * 1024;\n              trustedProxyCidrs: seq[string] = @[];\n              trustedForwardedHeaders: bool = false): HttpServer		658
-nim	getPort	cps/http/server/types.html#getPort,HttpServer	proc getPort(server: HttpServer): int		738
-nim	bindAndListen	cps/http/server/types.html#bindAndListen,HttpServer	proc bindAndListen(server: HttpServer)		742
-nim	stop	cps/http/server/types.html#stop,HttpServer	proc stop(server: HttpServer)		760
-nim	onStart	cps/http/server/types.html#onStart,HttpServer,proc)	proc onStart(server: HttpServer; cb: proc ())		768
-nim	onShutdown	cps/http/server/types.html#onShutdown,HttpServer,proc)	proc onShutdown(server: HttpServer; cb: proc ())		772
-nimgrp	==	cps/http/server/types.html#==-procs-all	proc		263
-nimgrp	isvalidheadervalue	cps/http/server/types.html#isValidHeaderValue-procs-all	proc		534
-nimgrp	eqcaseinsensitive	cps/http/server/types.html#eqCaseInsensitive-procs-all	proc		297
-nimgrp	!=	cps/http/server/types.html#!=-procs-all	proc		280
-nimgrp	isvalidheadername	cps/http/server/types.html#isValidHeaderName-procs-all	proc		509
-nimgrp	[]	cps/http/server/types.html#[]-procs-all	proc		230
-nimgrp	&	cps/http/server/types.html#&-procs-all	proc		177
-nimgrp	newresponse	cps/http/server/types.html#newResponse-procs-all	proc		429
-nimgrp	find	cps/http/server/types.html#find-procs-all	proc		315
-nimgrp	validateheaderpair	cps/http/server/types.html#validateHeaderPair-procs-all	proc		555
-nimgrp	view	cps/http/server/types.html#view-procs-all	proc		138
-nimgrp	items	cps/http/server/types.html#items-iterators-all	iterator		253
+nim	ByteView	cps/http/server/types.html#ByteView	object ByteView		27
+nim	HttpHeaderView	cps/http/server/types.html#HttpHeaderView	tuple HttpHeaderView		33
+nim	Http1LineLengths	cps/http/server/types.html#Http1LineLengths	type Http1LineLengths		40
+nim	HttpHeadersView	cps/http/server/types.html#HttpHeadersView	object HttpHeadersView		43
+nim	rcNone	cps/http/server/types.html#rcNone	ResponseControl.rcNone		65
+nim	rcPassRoute	cps/http/server/types.html#rcPassRoute	ResponseControl.rcPassRoute		65
+nim	rcContinue	cps/http/server/types.html#rcContinue	ResponseControl.rcContinue		65
+nim	rcHandled	cps/http/server/types.html#rcHandled	ResponseControl.rcHandled		65
+nim	ResponseControl	cps/http/server/types.html#ResponseControl	enum ResponseControl		65
+nim	TemplateRenderer	cps/http/server/types.html#TemplateRenderer	type TemplateRenderer		71
+nim	HttpRequest	cps/http/server/types.html#HttpRequest	object HttpRequest		73
+nim	HttpResponseBuilder	cps/http/server/types.html#HttpResponseBuilder	object HttpResponseBuilder		96
+nim	HttpHandler	cps/http/server/types.html#HttpHandler	type HttpHandler		105
+nim	HttpServerConfig	cps/http/server/types.html#HttpServerConfig	object HttpServerConfig		107
+nim	HttpServer	cps/http/server/types.html#HttpServer	type HttpServer		142
+nim	view	cps/http/server/types.html#view,openArray[char]	proc view(s: openArray[char]): ByteView		154
+nim	view	cps/http/server/types.html#view,openArray[byte]	proc view(bytes: openArray[byte]): ByteView		159
+nim	view	cps/http/server/types.html#view,ptr.UncheckedArray[char],int	proc view(data: ptr UncheckedArray[char]; len: int): ByteView		166
+nim	view	cps/http/server/types.html#view,ptr.UncheckedArray[char],int,int	proc view(data: ptr UncheckedArray[char]; start, len: int): ByteView		171
+nim	toString	cps/http/server/types.html#toString,ByteView	proc toString(v: ByteView): string		179
+nim	`$`	cps/http/server/types.html#$,ByteView	proc `$`(v: ByteView): string		188
+nim	`%`	cps/http/server/types.html#%,ByteView	proc `%`(v: ByteView): JsonNode		192
+nim	`&`	cps/http/server/types.html#&,ByteView,string	proc `&`(a: ByteView; b: string): string		204
+nim	`&`	cps/http/server/types.html#&,string,ByteView	proc `&`(a: string; b: ByteView): string		208
+nim	setMethod	cps/http/server/types.html#setMethod,HttpRequest,sinkstring	proc setMethod(req: var HttpRequest; value: sink string)		212
+nim	setBodyStorage	cps/http/server/types.html#setBodyStorage,HttpRequest,sinkstring	proc setBodyStorage(req: var HttpRequest; value: sink string)		218
+nim	sharedHeaders	cps/http/server/types.html#sharedHeaders,openArray[]	proc sharedHeaders(pairs: openArray[(string, string)]): HttpHeadersView		225
+nim	newOwnedRequest	cps/http/server/types.html#newOwnedRequest,string,string,seq[],string,string,string,string	proc newOwnedRequest(meth, path: string; headers: seq[(string, string)] = @[];\n                body: string = ""; httpVersion: string = "HTTP/1.1";\n                authority: string = ""; scheme: string = ""): HttpRequest		227
+nim	`[]`	cps/http/server/types.html#[],ByteView,int	proc `[]`(v: ByteView; i: int): char		253
+nim	`[]`	cps/http/server/types.html#[],ByteView,BackwardsIndex	proc `[]`(v: ByteView; i: BackwardsIndex): char		257
+nim	`[]`	cps/http/server/types.html#[],ByteView,HSlice[int,int]	proc `[]`(v: ByteView; slice: HSlice[int, int]): ByteView		261
+nim	`[]`	cps/http/server/types.html#[],ByteView,HSlice[int,BackwardsIndex]	proc `[]`(v: ByteView; slice: HSlice[int, BackwardsIndex]): ByteView		268
+nim	items	cps/http/server/types.html#items.i,ByteView	iterator items(v: ByteView): char		276
+nim	pairs	cps/http/server/types.html#pairs.i,ByteView	iterator pairs(v: ByteView): (int, char)		281
+nim	`==`	cps/http/server/types.html#==,ByteView,ByteView	proc `==`(a, b: ByteView): bool		286
+nim	`==`	cps/http/server/types.html#==,ByteView,string	proc `==`(a: ByteView; b: string): bool		291
+nim	`==`	cps/http/server/types.html#==,string,ByteView	proc `==`(a: string; b: ByteView): bool		296
+nim	`!=`	cps/http/server/types.html#!=,ByteView,string	proc `!=`(a: ByteView; b: string): bool		299
+nim	`!=`	cps/http/server/types.html#!=,string,ByteView	proc `!=`(a: string; b: ByteView): bool		302
+nim	cmpIgnoreCase	cps/http/server/types.html#cmpIgnoreCase,ByteView,string	proc cmpIgnoreCase(a: ByteView; b: string): int		306
+nim	eqCaseInsensitive	cps/http/server/types.html#eqCaseInsensitive,ByteView,string	proc eqCaseInsensitive(a: ByteView; b: string): bool		322
+nim	eqCaseInsensitive	cps/http/server/types.html#eqCaseInsensitive,ByteView,ByteView	proc eqCaseInsensitive(a, b: ByteView): bool		326
+nim	startsWith	cps/http/server/types.html#startsWith,ByteView,string	proc startsWith(v: ByteView; prefix: string): bool		330
+nim	find	cps/http/server/types.html#find,ByteView,char,int	proc find(v: ByteView; needle: char; start = 0): int		337
+nim	find	cps/http/server/types.html#find,ByteView,string,int	proc find(v: ByteView; needle: string; start = 0): int		349
+nim	contains	cps/http/server/types.html#contains,ByteView,string	proc contains(v: ByteView; needle: string): bool		363
+nim	hash	cps/http/server/types.html#hash,ByteView	proc hash(v: ByteView): Hash		367
+nim	rawHttp1Headers	cps/http/server/types.html#rawHttp1Headers,ByteView,int	proc rawHttp1Headers(raw: ByteView; count: int): HttpHeadersView		374
+nim	rawHttp1Headers	cps/http/server/types.html#rawHttp1Headers,ByteView,int,Http1LineLengths	proc rawHttp1Headers(raw: ByteView; count: int; lengths: Http1LineLengths): HttpHeadersView		378
+nim	len	cps/http/server/types.html#len,HttpHeadersView	proc len(headers: HttpHeadersView): int		398
+nim	items	cps/http/server/types.html#items.i,HttpHeadersView	iterator items(headers: HttpHeadersView): HttpHeaderView		427
+nim	`[]`	cps/http/server/types.html#[],HttpHeadersView,int	proc `[]`(headers: HttpHeadersView; index: int): HttpHeaderView		443
+nim	complete	cps/http/server/types.html#complete,CpsFuture[HttpResponseBuilder],sinkHttpResponseBuilder	proc complete(fut: CpsFuture[HttpResponseBuilder]; val: sink HttpResponseBuilder)		452
+nim	clearBody	cps/http/server/types.html#clearBody,HttpResponseBuilder	proc clearBody(resp: var HttpResponseBuilder)		458
+nim	recycleBody	cps/http/server/types.html#recycleBody,HttpResponseBuilder	proc recycleBody(resp: var HttpResponseBuilder)		499
+nim	releaseWritten	cps/http/server/types.html#releaseWritten,CpsFuture[HttpResponseBuilder]	proc releaseWritten(response: var CpsFuture[HttpResponseBuilder])		506
+nim	setBody	cps/http/server/types.html#setBody,HttpResponseBuilder,sinkstring	proc setBody(resp: var HttpResponseBuilder; body: sink string)		526
+nim	copyBody	cps/http/server/types.html#copyBody,HttpResponseBuilder,ByteView	proc copyBody(resp: var HttpResponseBuilder; body: ByteView)		536
+nim	newResponse	cps/http/server/types.html#newResponse,int,sinkstring,sinkseq[]	proc newResponse(statusCode: int; body: sink string = "";\n            headers: sink seq[(string, string)] = @[]): HttpResponseBuilder		554
+nim	newResponse	cps/http/server/types.html#newResponse,int,ByteView,sinkseq[]	proc newResponse(statusCode: int; body: ByteView;\n            headers: sink seq[(string, string)] = @[]): HttpResponseBuilder		561
+nim	newResponse	cps/http/server/types.html#newResponse,int,sinkstring,H	proc newResponse[H: seq[(string, string)]](statusCode: int; body: sink string;\n                                      headers: H): HttpResponseBuilder		573
+nim	newResponse	cps/http/server/types.html#newResponse,int,ByteView,H	proc newResponse[H: seq[(string, string)]](statusCode: int; body: ByteView;\n                                      headers: H): HttpResponseBuilder		579
+nim	hasReplyInput	cps/http/server/types.html#hasReplyInput,HttpRequest	proc hasReplyInput(req: HttpRequest): bool		585
+nim	retainReplyInput	cps/http/server/types.html#retainReplyInput,HttpRequest,ByteView	proc retainReplyInput(req: var HttpRequest; bytes: ByteView)		589
+nim	inReplyInput	cps/http/server/types.html#inReplyInput,HttpRequest,ByteView	proc inReplyInput(req: HttpRequest; body: ByteView): bool		594
+nim	newResponse	cps/http/server/types.html#newResponse,HttpRequest,int,ByteView	proc newResponse(req: HttpRequest; statusCode: int; body: ByteView): HttpResponseBuilder		603
+nim	passRouteResponse	cps/http/server/types.html#passRouteResponse,seq[]	proc passRouteResponse(headers: seq[(string, string)] = @[]): HttpResponseBuilder		610
+nim	continueResponse	cps/http/server/types.html#continueResponse	proc continueResponse(): HttpResponseBuilder		619
+nim	handledResponse	cps/http/server/types.html#handledResponse	proc handledResponse(): HttpResponseBuilder		628
+nim	eqCaseInsensitive	cps/http/server/types.html#eqCaseInsensitive,string,string	proc eqCaseInsensitive(a, b: string): bool		637
+nim	ensureContext	cps/http/server/types.html#ensureContext,HttpRequest	proc ensureContext(req: var HttpRequest)		641
+nim	getHeader	cps/http/server/types.html#getHeader,HttpRequest,string	proc getHeader(req: HttpRequest; name: string): ByteView		676
+nim	getHeader	cps/http/server/types.html#getHeader,HttpRequest,static[string]	proc getHeader(req: HttpRequest; name: static[string]): ByteView		680
+nim	getResponseHeader	cps/http/server/types.html#getResponseHeader,HttpResponseBuilder,string	proc getResponseHeader(resp: HttpResponseBuilder; name: string): string		684
+nim	isValidHeaderName	cps/http/server/types.html#isValidHeaderName,string	proc isValidHeaderName(name: string): bool		701
+nim	http1FieldNameLength	cps/http/server/types.html#http1FieldNameLength,ByteView	proc http1FieldNameLength(line: ByteView): int		710
+nim	isValidHeaderName	cps/http/server/types.html#isValidHeaderName,ByteView	proc isValidHeaderName(name: ByteView): bool		720
+nim	isValidLowercaseHeaderName	cps/http/server/types.html#isValidLowercaseHeaderName,string	proc isValidLowercaseHeaderName(name: string): bool		727
+nim	isValidHeaderValue	cps/http/server/types.html#isValidHeaderValue,ByteView	proc isValidHeaderValue(value: ByteView): bool		756
+nim	isValidHeaderValue	cps/http/server/types.html#isValidHeaderValue,string	proc isValidHeaderValue(value: string): bool		766
+nim	validateHeaderPair	cps/http/server/types.html#validateHeaderPair,ByteView,ByteView	proc validateHeaderPair(name, value: ByteView): bool		774
+nim	validateHeaderPair	cps/http/server/types.html#validateHeaderPair,string,string	proc validateHeaderPair(name, value: string): bool		778
+nim	validateResponseHeaders	cps/http/server/types.html#validateResponseHeaders,seq[]	proc validateResponseHeaders(headers: seq[(string, string)]): bool		782
+nim	isTrustedProxyAddress	cps/http/server/types.html#isTrustedProxyAddress,string,seq[string]	proc isTrustedProxyAddress(ip: string; cidrs: seq[string]): bool		836
+nim	statusMessage	cps/http/server/types.html#statusMessage,int	proc statusMessage(code: int): string		847
+nim	newHttpServer	cps/http/server/types.html#newHttpServer,HttpHandler,string,int,bool,string,string,bool,bool,int,bool,bool,bool,int,uint64,uint64,uint64,uint64,uint64,uint64,int,bool,int,bool,int,int,int,int,int,int,int,int,int,seq[string],bool	proc newHttpServer(handler: HttpHandler; host: string = "127.0.0.1"; port: int = 0;\n              useTls: bool = false; certFile: string = ""; keyFile: string = "";\n              enableHttp2: bool = true; enableHttp3: bool = false;\n              quicIdleTimeoutMs: int = 30000; quicUseRetry: bool = true;\n              quicEnableMigration: bool = true; quicEnableDatagram: bool = true;\n              quicMaxDatagramFrameSize: int = 1200;\n              quicInitialMaxData: uint64 = 1048576'u64;\n              quicInitialMaxStreamDataBidiLocal: uint64 = 262144'u64;\n              quicInitialMaxStreamDataBidiRemote: uint64 = 262144'u64;\n              quicInitialMaxStreamDataUni: uint64 = 262144'u64;\n              quicInitialMaxStreamsBidi: uint64 = 100'u64;\n              quicInitialMaxStreamsUni: uint64 = 100'u64;\n              maxConnections: int = 1000; reusePort: bool = false;\n              deferAcceptSeconds: int = 1; tcpNoDelay: bool = true;\n              initialReadBufferBytes: int = 2048;\n              maxRequestBodySize: int = 10240 * 1024;\n              readTimeoutMs: int = 30000; maxRequestLineSize: int = 8 * 1024;\n              maxHeaderLineSize: int = 8 * 1024;\n              maxHeaderBytes: int = 64 * 1024; maxHeaderCount: int = 100;\n              maxWsFrameBytes: int = 1024 * 1024;\n              maxWsMessageBytes: int = 16384 * 1024;\n              trustedProxyCidrs: seq[string] = @[];\n              trustedForwardedHeaders: bool = false): HttpServer		877
+nim	getPort	cps/http/server/types.html#getPort,HttpServer	proc getPort(server: HttpServer): int		957
+nim	bindAndListen	cps/http/server/types.html#bindAndListen,HttpServer	proc bindAndListen(server: HttpServer)		961
+nim	stop	cps/http/server/types.html#stop,HttpServer	proc stop(server: HttpServer)		979
+nim	onStart	cps/http/server/types.html#onStart,HttpServer,proc)	proc onStart(server: HttpServer; cb: proc ())		987
+nim	onShutdown	cps/http/server/types.html#onShutdown,HttpServer,proc)	proc onShutdown(server: HttpServer; cb: proc ())		991
+nimgrp	eqcaseinsensitive	cps/http/server/types.html#eqCaseInsensitive-procs-all	proc		322
+nimgrp	!=	cps/http/server/types.html#!=-procs-all	proc		299
+nimgrp	isvalidheadername	cps/http/server/types.html#isValidHeaderName-procs-all	proc		701
+nimgrp	[]	cps/http/server/types.html#[]-procs-all	proc		253
+nimgrp	&	cps/http/server/types.html#&-procs-all	proc		204
+nimgrp	newresponse	cps/http/server/types.html#newResponse-procs-all	proc		554
+nimgrp	find	cps/http/server/types.html#find-procs-all	proc		337
+nimgrp	validateheaderpair	cps/http/server/types.html#validateHeaderPair-procs-all	proc		774
+nimgrp	==	cps/http/server/types.html#==-procs-all	proc		286
+nimgrp	getheader	cps/http/server/types.html#getHeader-procs-all	proc		676
+nimgrp	rawhttp1headers	cps/http/server/types.html#rawHttp1Headers-procs-all	proc		374
+nimgrp	isvalidheadervalue	cps/http/server/types.html#isValidHeaderValue-procs-all	proc		756
+nimgrp	view	cps/http/server/types.html#view-procs-all	proc		154
+nimgrp	items	cps/http/server/types.html#items-iterators-all	iterator		276

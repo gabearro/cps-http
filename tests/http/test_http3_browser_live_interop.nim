@@ -10,7 +10,7 @@ when defined(useBoringSSL):
   import cps/eventloop
   import cps/httpserver
   import cps/httpclient
-  import ../quic/interop_helpers
+  import ./http3_fixture
 
   proc tickBounded(loop: EventLoop, maxBlockMs: int = 10) =
     discard loop.registerTimer(maxBlockMs, proc() = discard)

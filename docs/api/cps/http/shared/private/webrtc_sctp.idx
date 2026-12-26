@@ -1,0 +1,17 @@
+nimTitle	webrtc_sctp	cps/http/shared/private/webrtc_sctp.html	module cps/http/shared/private/webrtc_sctp		0
+nim	SctpMtu	cps/http/shared/private/webrtc_sctp.html#SctpMtu	const SctpMtu		13
+nim	SctpMessage	cps/http/shared/private/webrtc_sctp.html#SctpMessage	object SctpMessage		53
+nim	SctpAssociation	cps/http/shared/private/webrtc_sctp.html#SctpAssociation	type SctpAssociation		83
+nim	newSctpAssociation	cps/http/shared/private/webrtc_sctp.html#newSctpAssociation,bool,uint16,uint16,int	proc newSctpAssociation(active: bool; localPort = 5000'u16; remotePort = 5000'u16;\n                   maxMessageSize = 262144): SctpAssociation		193
+nim	established	cps/http/shared/private/webrtc_sctp.html#established,SctpAssociation	proc established(a: SctpAssociation): bool		208
+nim	closed	cps/http/shared/private/webrtc_sctp.html#closed,SctpAssociation	proc closed(a: SctpAssociation): bool		212
+nim	error	cps/http/shared/private/webrtc_sctp.html#error,SctpAssociation	proc error(a: SctpAssociation): string		216
+nim	bufferedAmount	cps/http/shared/private/webrtc_sctp.html#bufferedAmount,SctpAssociation	proc bufferedAmount(a: SctpAssociation): int		220
+nim	receivedAmount	cps/http/shared/private/webrtc_sctp.html#receivedAmount,SctpAssociation	proc receivedAmount(a: SctpAssociation): int		224
+nim	roundTripMs	cps/http/shared/private/webrtc_sctp.html#roundTripMs,SctpAssociation	proc roundTripMs(a: SctpAssociation): float		228
+nim	close	cps/http/shared/private/webrtc_sctp.html#close,SctpAssociation	proc close(a: SctpAssociation)		252
+nim	popMessage	cps/http/shared/private/webrtc_sctp.html#popMessage,SctpAssociation,SctpMessage	proc popMessage(a: SctpAssociation; m: var SctpMessage): bool		362
+nim	send	cps/http/shared/private/webrtc_sctp.html#send,SctpAssociation,uint16,uint32,string	proc send(a: SctpAssociation; streamId: uint16; ppid: uint32; data: string): bool		468
+nim	receive	cps/http/shared/private/webrtc_sctp.html#receive,SctpAssociation,string,int64	proc receive(a: SctpAssociation; packet: string; nowMs: int64)		677
+nim	step	cps/http/shared/private/webrtc_sctp.html#step,SctpAssociation,int64	proc step(a: SctpAssociation; nowMs: int64): seq[string]		831
+nim	nextTimeoutMs	cps/http/shared/private/webrtc_sctp.html#nextTimeoutMs,SctpAssociation,int64	proc nextTimeoutMs(a: SctpAssociation; nowMs: int64): int		847

@@ -38,31 +38,25 @@ proc newMetricsCollector*(buckets: seq[float]): MetricsCollector =
   )
   initLock(result.lock)
 
-proc record*(collector: MetricsCollector, meth, pattern: string, status: int, durationMs: float) =
-  ## Record a completed request metric. Thread-safe.
+proc recordKey(collector: MetricsCollector, key: string, status: int, durationMs: float) =
   acquire(collector.lock)
   defer: release(collector.lock)
-  let key = meth & " " & pattern
-  if key notin collector.routes:
-    var buckets: seq[HistogramBucket]
-    for b in collector.defaultBuckets:
-      buckets.add HistogramBucket(le: b, count: 0)
-    collector.routes[key] = RouteMetrics(
-      requestCount: 0,
-      statusCounts: initTable[int, int](),
-      buckets: buckets,
-      sumMs: 0.0
-    )
-  var m = collector.routes[key]
+  # The entry stays in place under the lock. Copying it would copy every
+  # status count and histogram bucket on every request.
+  let m = addr collector.routes.mgetOrPut(key, RouteMetrics())
+  if m.requestCount == 0:
+    m.buckets = newSeqOfCap[HistogramBucket](collector.defaultBuckets.len)
+    for bound in collector.defaultBuckets:
+      m.buckets.add HistogramBucket(le: bound)
   inc m.requestCount
-  if status notin m.statusCounts:
-    m.statusCounts[status] = 0
-  m.statusCounts[status] = m.statusCounts[status] + 1
+  inc m.statusCounts.mgetOrPut(status, 0)
   m.sumMs += durationMs
-  for i in 0 ..< m.buckets.len:
-    if durationMs <= m.buckets[i].le:
-      inc m.buckets[i].count
-  collector.routes[key] = m
+  for bucket in m.buckets.mitems:
+    if durationMs <= bucket.le: inc bucket.count
+
+proc record*(collector: MetricsCollector, meth, pattern: string, status: int, durationMs: float) =
+  ## Record a completed request metric. Updates to a route share the collector lock.
+  collector.recordKey(meth & " " & pattern, status, durationMs)
 
 proc renderPrometheus*(collector: MetricsCollector): string =
   ## Render all collected metrics in Prometheus exposition format.
@@ -99,31 +93,35 @@ proc renderPrometheus*(collector: MetricsCollector): string =
     result.add "http_request_duration_ms_count{" & labels &
       "} " & $m.requestCount & "\n"
 
+type RequestSample = object
+  collector: MetricsCollector
+  started: float
+  key: string
+
+proc sampleKey(req: HttpRequest): string =
+  # Take one owned snapshot before invoking downstream middleware. The
+  # pattern in a shared request context can change while the result is pending.
+  var path = req.path
+  if req.context != nil and req.context.hasKey("route_pattern"):
+    path = view(req.context["route_pattern"])
+  else:
+    let query = path.find('?')
+    if query >= 0: path.len = query
+  result = newString(req.meth.len + 1 + path.len)
+  if req.meth.len > 0: copyMem(addr result[0], req.meth.data, req.meth.len)
+  result[req.meth.len] = ' '
+  if path.len > 0: copyMem(addr result[req.meth.len + 1], path.data, path.len)
+
+proc recordStatus(sample: RequestSample, status: int, err: ref CatchableError) =
+  let duration = (epochTime() - sample.started) * 1000.0
+  sample.collector.recordKey(sample.key, status, duration)
+
 proc metricsMiddleware*(collector: MetricsCollector): Middleware =
-  ## Create a middleware that records request count and latency metrics.
-  ##
-  ## The middleware measures the time taken by downstream handlers and records
-  ## the method, path, and status code for each request.
-  let cap = collector
-  result = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.closure.} =
-    let startTime = epochTime()
-    let capturedMethod = req.meth.toString()
-    let capturedPath =
-      if req.context.isNil: pathWithoutQuery(req.path.toString())
-      else: req.context.getOrDefault("route_pattern", pathWithoutQuery(req.path.toString()))
-    let fut = next(req)
-    let resultFut = newCpsFuture[HttpResponseBuilder]()
-    fut.addCallback(proc() =
-      let duration = (epochTime() - startTime) * 1000.0
-      if fut.hasError():
-        cap.record(capturedMethod, capturedPath, 500, duration)
-        resultFut.fail(fut.getError())
-      else:
-        let resp = fut.read()
-        cap.record(capturedMethod, capturedPath, resp.statusCode, duration)
-        resultFut.complete(resp)
-    )
-    return resultFut
+  ## Measure the downstream request once, using the route pattern if present.
+  ## Failed requests count as status 500. Query strings are excluded from paths.
+  result = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+    let sample = RequestSample(collector: collector, started: epochTime(), key: sampleKey(req))
+    observeStatus(next(req), sample, recordStatus)
 
 proc metricsHandler*(collector: MetricsCollector): HttpHandler =
   ## Create an HTTP handler that serves the /metrics endpoint in Prometheus format.
@@ -132,9 +130,7 @@ proc metricsHandler*(collector: MetricsCollector): HttpHandler =
   ##   router.get("/metrics", collector.metricsHandler())
   let cap = collector
   result = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
-    let body = cap.renderPrometheus()
-    let fut = newCpsFuture[HttpResponseBuilder]()
-    fut.complete(newResponse(200, body, @[
-      ("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-    ]))
-    return fut
+    var response = newResponse(200, cap.renderPrometheus())
+    response.headers = @[("Content-Type", "text/plain; version=0.0.4; charset=utf-8")]
+    when declared(completedFutureOwned): completedFutureOwned(move(response))
+    else: completedFuture(response)

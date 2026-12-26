@@ -61,6 +61,21 @@
       <li><a class="reference" href="#AcceptEntry" title="AcceptEntry = object
   mediaType*: string
   quality*: float">AcceptEntry</a></li>
+<li><a class="reference" href="#AfterAction" title="AfterAction = proc (req: HttpRequest; resp: sink HttpResponseBuilder): RouteOutcome {.
+    closure.}">AfterAction</a></li>
+<li><a class="reference" href="#ConnectionHandler" title="ConnectionHandler = object">ConnectionHandler</a></li>
+<li><a class="reference" href="#ErrorAction" title="ErrorAction = proc (req: HttpRequest; err: ref CatchableError;
+                    pp, qp: RouteParams): RouteOutcome {.closure.}">ErrorAction</a></li>
+<li><a class="reference" href="#ErrorHandler" title="ErrorHandler = proc (req: HttpRequest; err: ref CatchableError): CpsFuture[
+    HttpResponseBuilder] {.closure.}">ErrorHandler</a></li>
+<li><a class="reference" href="#HookPlan" title="HookPlan = object">HookPlan</a></li>
+<li><a class="reference" href="#InlineAfter" title="InlineAfter = proc (req: HttpRequest; resp: HttpResponseBuilder;
+                    headers: seq[(string, string)]; unchanged: var bool): HttpResponseBuilder {.
+    closure.}">InlineAfter</a></li>
+<li><a class="reference" href="#InlineMiddleware" title="InlineMiddleware = proc (req: HttpRequest; next: HttpHandler): RouteOutcome {.
+    closure.}">InlineMiddleware</a></li>
+<li><a class="reference" href="#InlineRoute" title="InlineRoute = proc (req: HttpRequest; pp, qp: RouteParams): RouteOutcome {.
+    closure.}">InlineRoute</a></li>
 <li><a class="reference" href="#Middleware" title="Middleware = proc (req: HttpRequest; next: HttpHandler): CpsFuture[
     HttpResponseBuilder] {.closure.}">Middleware</a></li>
 <li><a class="reference" href="#PathSegment" title="PathSegment = object
@@ -89,13 +104,13 @@
   name*: string              ## Optional route name for URL generation">RouteEntry</a></li>
 <li><a class="reference" href="#RouteHandler" title="RouteHandler = proc (req: HttpRequest; pp: RouteParams; qp: RouteParams): CpsFuture[
     HttpResponseBuilder] {.closure.}">RouteHandler</a></li>
+<li><a class="reference" href="#RouteOutcome" title="RouteOutcome = CpsPoll[HttpResponseBuilder]">RouteOutcome</a></li>
 <li><a class="reference" href="#RouteParams" title="RouteParams = object">RouteParams</a></li>
 <li><a class="reference" href="#Router" title="Router = ref object
   routes*: seq[RouteEntry]
   globalMiddlewares*: seq[Middleware] ## Applied to fallback responses (404/auto OPTIONS/etc.).
   notFoundHandler*: HttpHandler
-  errorHandler*: proc (req: HttpRequest; err: ref CatchableError): CpsFuture[
-      HttpResponseBuilder] {.closure.}
+  errorHandler*: ErrorHandler
   beforeMiddlewares*: seq[Middleware]
   afterMiddlewares*: seq[Middleware]
   trailingSlash*: TrailingSlashBehavior
@@ -132,6 +147,21 @@
   <li><a class="reference" href="#accessLogMiddleware%2Cstring" title="accessLogMiddleware(format: string = &quot;combined&quot;): Middleware">accessLogMiddleware(format: string = &quot;combined&quot;): Middleware</a></li>
 
 </ul>
+<ul class="simple nested-toc-section">addAfter
+  <li><a class="reference" href="#addAfter%2CHookPlan%2CMiddleware%2CAfterAction" title="addAfter(hooks: var HookPlan; wrapper: Middleware; action: AfterAction)">addAfter(hooks: var HookPlan; wrapper: Middleware; action: AfterAction)</a></li>
+<li><a class="reference" href="#addAfter%2CHookPlan%2CMiddleware%2CInlineAfter" title="addAfter(hooks: var HookPlan; wrapper: Middleware; action: InlineAfter)">addAfter(hooks: var HookPlan; wrapper: Middleware; action: InlineAfter)</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">addBefore
+  <li><a class="reference" href="#addBefore%2CHookPlan%2CMiddleware%2CInlineRoute" title="addBefore(hooks: var HookPlan; wrapper: Middleware; action: InlineRoute)">addBefore(hooks: var HookPlan; wrapper: Middleware; action: InlineRoute)</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">addMiddlewareEntry
+  <li><a class="reference" href="#addMiddlewareEntry%2CHookPlan%2CMiddleware%2CInlineMiddleware" title="addMiddlewareEntry(hooks: var HookPlan; wrapper: Middleware;
+                   action: InlineMiddleware)">addMiddlewareEntry(hooks: var HookPlan; wrapper: Middleware;
+                   action: InlineMiddleware)</a></li>
+
+</ul>
 <ul class="simple nested-toc-section">bodySizeLimitMiddleware
   <li><a class="reference" href="#bodySizeLimitMiddleware%2Cint" title="bodySizeLimitMiddleware(maxBytes: int): Middleware">bodySizeLimitMiddleware(maxBytes: int): Middleware</a></li>
 
@@ -148,6 +178,10 @@
   <li><a class="reference" href="#compressionMiddleware%2Cint%2CCompressionLevel" title="compressionMiddleware(minBodySize: int = 256;
                       level: CompressionLevel = clDefault): Middleware">compressionMiddleware(minBodySize: int = 256;
                       level: CompressionLevel = clDefault): Middleware</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">connectionHandler
+  <li><a class="reference" href="#connectionHandler%2CHttpHandler" title="connectionHandler(handler: HttpHandler): ConnectionHandler">connectionHandler(handler: HttpHandler): ConnectionHandler</a></li>
 
 </ul>
 <ul class="simple nested-toc-section">contains
@@ -194,6 +228,10 @@
     HttpResponseBuilder]</a></li>
 
 </ul>
+<ul class="simple nested-toc-section">futureResponse
+  <li><a class="reference" href="#futureResponse%2CsinkRouteOutcome" title="futureResponse(response: sink RouteOutcome): CpsFuture[HttpResponseBuilder]">futureResponse(response: sink RouteOutcome): CpsFuture[HttpResponseBuilder]</a></li>
+
+</ul>
 <ul class="simple nested-toc-section">getCookie
   <li><a class="reference" href="#getCookie%2CHttpRequest%2Cstring" title="getCookie(req: HttpRequest; name: string): string">getCookie(req: HttpRequest; name: string): string</a></li>
 
@@ -210,6 +248,23 @@
   <li><a class="reference" href="#htmlResponse%2Cint%2Cstring%2Cseq%5B%5D" title="htmlResponse(code: int; body: string;
              extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder">htmlResponse(code: int; body: string;
              extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">installErrorHandler
+  <li><a class="reference" href="#installErrorHandler%2CRouter%2CErrorAction" title="installErrorHandler(router: Router; action: ErrorAction)">installErrorHandler(router: Router; action: ErrorAction)</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">installHooks
+  <li><a class="reference" href="#installHooks%2CRouter%2CsinkHookPlan" title="installHooks(router: Router; hooks: sink HookPlan)">installHooks(router: Router; hooks: sink HookPlan)</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">installNotFound
+  <li><a class="reference" href="#installNotFound%2CRouter%2CInlineRoute" title="installNotFound(router: Router; action: InlineRoute)">installNotFound(router: Router; action: InlineRoute)</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">installRoute
+  <li><a class="reference" href="#installRoute%2CRouteEntry%2CInlineRoute" title="installRoute(route: var RouteEntry; action: InlineRoute)">installRoute(route: var RouteEntry; action: InlineRoute)</a></li>
+<li><a class="reference" href="#installRoute%2CRouteEntry%2CRouteHandler" title="installRoute(route: var RouteEntry; action: RouteHandler)">installRoute(route: var RouteEntry; action: RouteHandler)</a></li>
 
 </ul>
 <ul class="simple nested-toc-section">jsonResponse
@@ -259,6 +314,12 @@
 <li><a class="reference" href="#negotiateContentType%2Cstring%2Cseq%5Bstring%5D" title="negotiateContentType(acceptHeader: string; available: seq[string]): string">negotiateContentType(acceptHeader: string; available: seq[string]): string</a></li>
 
 </ul>
+<ul class="simple nested-toc-section">observeStatus
+  <li><a class="reference" href="#observeStatus%2CCpsFuture%5BHttpResponseBuilder%5D%2CsinkT%2CStatusObserver%5BT%5D" title="observeStatus[T](source: CpsFuture[HttpResponseBuilder]; context: sink T;
+                 observer: StatusObserver[T]): CpsFuture[HttpResponseBuilder]">observeStatus[T](source: CpsFuture[HttpResponseBuilder]; context: sink T;
+                 observer: StatusObserver[T]): CpsFuture[HttpResponseBuilder]</a></li>
+
+</ul>
 <ul class="simple nested-toc-section">parseAcceptHeader
   <li><a class="reference" href="#parseAcceptHeader%2Cstring" title="parseAcceptHeader(header: string): seq[AcceptEntry]">parseAcceptHeader(header: string): seq[AcceptEntry]</a></li>
 
@@ -303,6 +364,18 @@
 </ul>
 <ul class="simple nested-toc-section">pathWithoutQuery
   <li><a class="reference" href="#pathWithoutQuery%2Cstring" title="pathWithoutQuery(path: string): string">pathWithoutQuery(path: string): string</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">pollHttpHandler
+  <li><a class="reference" href="#pollHttpHandler%2CHttpHandler%2CHttpRequest%2CHttpResponseBuilder" title="pollHttpHandler(handler: HttpHandler; req: HttpRequest;
+                value: var HttpResponseBuilder): CpsFuture[HttpResponseBuilder]">pollHttpHandler(handler: HttpHandler; req: HttpRequest;
+                value: var HttpResponseBuilder): CpsFuture[HttpResponseBuilder]</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">pollInlineHttpCall
+  <li><a class="reference" href="#pollInlineHttpCall%2CHttpHandler%2CHttpRequest" title="pollInlineHttpCall(handler: HttpHandler; req: HttpRequest): CpsPoll[
+    HttpResponseBuilder]">pollInlineHttpCall(handler: HttpHandler; req: HttpRequest): CpsPoll[
+    HttpResponseBuilder]</a></li>
 
 </ul>
 <ul class="simple nested-toc-section">queryParamBool
@@ -393,6 +466,19 @@
   <li><a class="reference" href="#splitPathParts%2Cstring" title="splitPathParts(path: string): seq[string]">splitPathParts(path: string): seq[string]</a></li>
 
 </ul>
+<ul class="simple nested-toc-section">startHttpHandler
+  <li><a class="reference" href="#startHttpHandler%2CHttpHandler%2CHttpRequest%2CHttpResponseBuilder%2CCpsFuture%5BHttpResponseBuilder%5D" title="startHttpHandler(handler: HttpHandler; req: HttpRequest;
+                 value: var HttpResponseBuilder;
+                 pending: var CpsFuture[HttpResponseBuilder])">startHttpHandler(handler: HttpHandler; req: HttpRequest;
+                 value: var HttpResponseBuilder;
+                 pending: var CpsFuture[HttpResponseBuilder])</a></li>
+<li><a class="reference" href="#startHttpHandler%2CConnectionHandler%2CHttpRequest%2CHttpResponseBuilder%2CCpsFuture%5BHttpResponseBuilder%5D" title="startHttpHandler(handler: var ConnectionHandler; req: HttpRequest;
+                 value: var HttpResponseBuilder;
+                 pending: var CpsFuture[HttpResponseBuilder])">startHttpHandler(handler: var ConnectionHandler; req: HttpRequest;
+                 value: var HttpResponseBuilder;
+                 pending: var CpsFuture[HttpResponseBuilder])</a></li>
+
+</ul>
 <ul class="simple nested-toc-section">textResponse
   <li><a class="reference" href="#textResponse%2Cint%2Cstring%2Cseq%5B%5D" title="textResponse(code: int; body: string;
              extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder">textResponse(code: int; body: string;
@@ -417,6 +503,24 @@
     </ul>
   </details>
 </li>
+<li>
+  <details open>
+    <summary><a class="reference reference-toplevel" href="#17" id="67">Macros</a></summary>
+    <ul class="simple simple-toc-section">
+      <ul class="simple nested-toc-section">compiledHandler
+  <li><a class="reference" href="#compiledHandler.m%2CHttpHandler" title="compiledHandler(handler: HttpHandler): untyped">compiledHandler(handler: HttpHandler): untyped</a></li>
+
+</ul>
+<ul class="simple nested-toc-section">fixedHandler
+  <li><a class="reference" href="#fixedHandler.m%2CRouter%2Cstatic%5Bseq%5B%5D%5D%2Cuntyped" title="fixedHandler(router: Router; specs: static[seq[(string, seq[PathSegment])]];
+             actions: untyped = nil): untyped">fixedHandler(router: Router; specs: static[seq[(string, seq[PathSegment])]];
+             actions: untyped = nil): untyped</a></li>
+
+</ul>
+
+    </ul>
+  </details>
+</li>
 
 </ul>
 
@@ -431,7 +535,7 @@
     <div class="section" id="6">
   <h1><a class="toc-backref" href="#6">Imports</a></h1>
   <dl class="item">
-    <a class="reference external" href="types.html">types</a>, <a class="reference external" href="../shared/compression.html">../shared/compression</a>
+    <a class="reference external" href="types.html">types</a>, <a class="reference external" href="private/response_fields.html">private/response_fields</a>, <a class="reference external" href="../shared/compression.html">../shared/compression</a>
   </dl>
 </div>
 <div class="section" id="7">
@@ -445,6 +549,77 @@
     
     
     
+  </dd>
+</div>
+<div id="AfterAction">
+  <dt><pre><a href="router.html#AfterAction"><span class="Identifier">AfterAction</span></a> <span class="Other">=</span> <span class="Keyword">proc</span> <span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">resp</span><span class="Other">:</span> <span class="Identifier">sink</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">)</span><span class="Other">:</span> <a href="router.html#RouteOutcome"><span class="Identifier">RouteOutcome</span></a> {.
+    <span class="Identifier">closure</span>.}</pre></dt>
+  <dd>
+
+
+
+  </dd>
+</div>
+<div id="ConnectionHandler">
+  <dt><pre><a href="router.html#ConnectionHandler"><span class="Identifier">ConnectionHandler</span></a> <span class="Other">=</span> <span class="Keyword">object</span></pre></dt>
+  <dd>
+
+    Bind a single HTTP/1 connection to its immutable public handler. Only toHandler can supply a router, and only on a real request.
+
+  </dd>
+</div>
+<div id="ErrorAction">
+  <dt><pre><a href="router.html#ErrorAction"><span class="Identifier">ErrorAction</span></a> <span class="Other">=</span> <span class="Keyword">proc</span> <span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">err</span><span class="Other">:</span> <span class="Keyword">ref</span> <span class="Identifier">CatchableError</span><span class="Other">;</span>
+                    <span class="Identifier">pp</span><span class="Other">,</span> <span class="Identifier">qp</span><span class="Other">:</span> <a href="router.html#RouteParams"><span class="Identifier">RouteParams</span></a><span class="Other">)</span><span class="Other">:</span> <a href="router.html#RouteOutcome"><span class="Identifier">RouteOutcome</span></a> {.<span class="Identifier">closure</span>.}</pre></dt>
+  <dd>
+
+
+
+  </dd>
+</div>
+<div id="ErrorHandler">
+  <dt><pre><a href="router.html#ErrorHandler"><span class="Identifier">ErrorHandler</span></a> <span class="Other">=</span> <span class="Keyword">proc</span> <span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">err</span><span class="Other">:</span> <span class="Keyword">ref</span> <span class="Identifier">CatchableError</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span>
+    <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span> {.<span class="Identifier">closure</span>.}</pre></dt>
+  <dd>
+
+
+
+  </dd>
+</div>
+<div id="HookPlan">
+  <dt><pre><a href="router.html#HookPlan"><span class="Identifier">HookPlan</span></a> <span class="Other">=</span> <span class="Keyword">object</span></pre></dt>
+  <dd>
+
+
+
+  </dd>
+</div>
+<div id="InlineAfter">
+  <dt><pre><a href="router.html#InlineAfter"><span class="Identifier">InlineAfter</span></a> <span class="Other">=</span> <span class="Keyword">proc</span> <span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">resp</span><span class="Other">:</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">;</span>
+                    <span class="Identifier">headers</span><span class="Other">:</span> <span class="Identifier">seq</span><span class="Other">[</span><span class="Other">(</span><span class="Identifier">string</span><span class="Other">,</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">]</span><span class="Other">;</span> <span class="Identifier">unchanged</span><span class="Other">:</span> <span class="Keyword">var</span> <span class="Identifier">bool</span><span class="Other">)</span><span class="Other">:</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a> {.
+    <span class="Identifier">closure</span>.}</pre></dt>
+  <dd>
+
+
+
+  </dd>
+</div>
+<div id="InlineMiddleware">
+  <dt><pre><a href="router.html#InlineMiddleware"><span class="Identifier">InlineMiddleware</span></a> <span class="Other">=</span> <span class="Keyword">proc</span> <span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">next</span><span class="Other">:</span> <a href="types.html#HttpHandler"><span class="Identifier">HttpHandler</span></a><span class="Other">)</span><span class="Other">:</span> <a href="router.html#RouteOutcome"><span class="Identifier">RouteOutcome</span></a> {.
+    <span class="Identifier">closure</span>.}</pre></dt>
+  <dd>
+
+
+
+  </dd>
+</div>
+<div id="InlineRoute">
+  <dt><pre><a href="router.html#InlineRoute"><span class="Identifier">InlineRoute</span></a> <span class="Other">=</span> <span class="Keyword">proc</span> <span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">pp</span><span class="Other">,</span> <span class="Identifier">qp</span><span class="Other">:</span> <a href="router.html#RouteParams"><span class="Identifier">RouteParams</span></a><span class="Other">)</span><span class="Other">:</span> <a href="router.html#RouteOutcome"><span class="Identifier">RouteOutcome</span></a> {.
+    <span class="Identifier">closure</span>.}</pre></dt>
+  <dd>
+
+
+
   </dd>
 </div>
 <div id="Middleware">
@@ -517,6 +692,14 @@
     
   </dd>
 </div>
+<div id="RouteOutcome">
+  <dt><pre><a href="router.html#RouteOutcome"><span class="Identifier">RouteOutcome</span></a> <span class="Other">=</span> <span class="Identifier">CpsPoll</span><span class="Other">[</span><a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span></pre></dt>
+  <dd>
+
+
+
+  </dd>
+</div>
 <div id="RouteParams">
   <dt><pre><a href="router.html#RouteParams"><span class="Identifier">RouteParams</span></a> <span class="Other">=</span> <span class="Keyword">object</span></pre></dt>
   <dd>
@@ -530,8 +713,7 @@
   <span class="Identifier">routes</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">seq</span><span class="Other">[</span><a href="router.html#RouteEntry"><span class="Identifier">RouteEntry</span></a><span class="Other">]</span>
   <span class="Identifier">globalMiddlewares</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">seq</span><span class="Other">[</span><a href="router.html#Middleware"><span class="Identifier">Middleware</span></a><span class="Other">]</span> <span class="Comment">## Applied to fallback responses (404/auto OPTIONS/etc.).</span>
   <span class="Identifier">notFoundHandler</span><span class="Operator">*</span><span class="Other">:</span> <a href="types.html#HttpHandler"><span class="Identifier">HttpHandler</span></a>
-  <span class="Identifier">errorHandler</span><span class="Operator">*</span><span class="Other">:</span> <span class="Keyword">proc</span> <span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">err</span><span class="Other">:</span> <span class="Keyword">ref</span> <span class="Identifier">CatchableError</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span>
-      <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span> {.<span class="Identifier">closure</span>.}
+  <span class="Identifier">errorHandler</span><span class="Operator">*</span><span class="Other">:</span> <a href="router.html#ErrorHandler"><span class="Identifier">ErrorHandler</span></a>
   <span class="Identifier">beforeMiddlewares</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">seq</span><span class="Other">[</span><a href="router.html#Middleware"><span class="Identifier">Middleware</span></a><span class="Other">]</span>
   <span class="Identifier">afterMiddlewares</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">seq</span><span class="Other">[</span><a href="router.html#Middleware"><span class="Identifier">Middleware</span></a><span class="Other">]</span>
   <span class="Identifier">trailingSlash</span><span class="Operator">*</span><span class="Other">:</span> <a href="router.html#TrailingSlashBehavior"><span class="Identifier">TrailingSlashBehavior</span></a>
@@ -601,7 +783,53 @@
     <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Structured access log middleware. Logs method, path, status, and duration.
+    Log method, path, status and duration. Combined logs include the user agent.
+
+  </dd>
+</div>
+
+</div>
+<div id="addAfter-procs-all">
+  <div id="addAfter,HookPlan,Middleware,AfterAction">
+  <dt><pre><span class="Keyword">proc</span> <a href="#addAfter%2CHookPlan%2CMiddleware%2CAfterAction"><span class="Identifier">addAfter</span></a><span class="Other">(</span><span class="Identifier">hooks</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="router.html#HookPlan"><span class="Identifier">HookPlan</span></a><span class="Other">;</span> <span class="Identifier">wrapper</span><span class="Other">:</span> <a href="router.html#Middleware"><span class="Identifier">Middleware</span></a><span class="Other">;</span> <span class="Identifier">action</span><span class="Other">:</span> <a href="router.html#AfterAction"><span class="Identifier">AfterAction</span></a><span class="Other">)</span> {.
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Record an after hook that may suspend before returning the response.
+
+  </dd>
+</div>
+<div id="addAfter,HookPlan,Middleware,InlineAfter">
+  <dt><pre><span class="Keyword">proc</span> <a href="#addAfter%2CHookPlan%2CMiddleware%2CInlineAfter"><span class="Identifier">addAfter</span></a><span class="Other">(</span><span class="Identifier">hooks</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="router.html#HookPlan"><span class="Identifier">HookPlan</span></a><span class="Other">;</span> <span class="Identifier">wrapper</span><span class="Other">:</span> <a href="router.html#Middleware"><span class="Identifier">Middleware</span></a><span class="Other">;</span> <span class="Identifier">action</span><span class="Other">:</span> <a href="router.html#InlineAfter"><span class="Identifier">InlineAfter</span></a><span class="Other">)</span> {.
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Record a synchronous after hook that may keep the response unchanged.
+
+  </dd>
+</div>
+
+</div>
+<div id="addBefore-procs-all">
+  <div id="addBefore,HookPlan,Middleware,InlineRoute">
+  <dt><pre><span class="Keyword">proc</span> <a href="#addBefore%2CHookPlan%2CMiddleware%2CInlineRoute"><span class="Identifier">addBefore</span></a><span class="Other">(</span><span class="Identifier">hooks</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="router.html#HookPlan"><span class="Identifier">HookPlan</span></a><span class="Other">;</span> <span class="Identifier">wrapper</span><span class="Other">:</span> <a href="router.html#Middleware"><span class="Identifier">Middleware</span></a><span class="Other">;</span> <span class="Identifier">action</span><span class="Other">:</span> <a href="router.html#InlineRoute"><span class="Identifier">InlineRoute</span></a><span class="Other">)</span> {.
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Record the public wrapper and its matching generated before hook.
+
+  </dd>
+</div>
+
+</div>
+<div id="addMiddlewareEntry-procs-all">
+  <div id="addMiddlewareEntry,HookPlan,Middleware,InlineMiddleware">
+  <dt><pre><span class="Keyword">proc</span> <a href="#addMiddlewareEntry%2CHookPlan%2CMiddleware%2CInlineMiddleware"><span class="Identifier">addMiddlewareEntry</span></a><span class="Other">(</span><span class="Identifier">hooks</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="router.html#HookPlan"><span class="Identifier">HookPlan</span></a><span class="Other">;</span> <span class="Identifier">wrapper</span><span class="Other">:</span> <a href="router.html#Middleware"><span class="Identifier">Middleware</span></a><span class="Other">;</span>
+                        <span class="Identifier">action</span><span class="Other">:</span> <a href="router.html#InlineMiddleware"><span class="Identifier">InlineMiddleware</span></a><span class="Other">)</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Register a named middleware action for a closed DSL handler.
     
   </dd>
 </div>
@@ -625,7 +853,7 @@
     <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Chain middlewares around a final handler, building from inside out. Uses closure factory to avoid capture-by-reference gotcha in loops.
+    Wrap a final handler in middleware, building from inside out.
     
   </dd>
 </div>
@@ -650,7 +878,19 @@
     <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Factory returning a compression middleware that gzip/deflate/br/zstd compresses response bodies based on Accept-Encoding.
+    Compress negotiated response bodies only when doing so saves bytes.
+
+  </dd>
+</div>
+
+</div>
+<div id="connectionHandler-procs-all">
+  <div id="connectionHandler,HttpHandler">
+  <dt><pre><span class="Keyword">proc</span> <a href="#connectionHandler%2CHttpHandler"><span class="Identifier">connectionHandler</span></a><span class="Other">(</span><span class="Identifier">handler</span><span class="Other">:</span> <a href="types.html#HttpHandler"><span class="Identifier">HttpHandler</span></a><span class="Other">)</span><span class="Other">:</span> <a href="router.html#ConnectionHandler"><span class="Identifier">ConnectionHandler</span></a> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Keep a handler and its resolved routing state for one HTTP connection.
     
   </dd>
 </div>
@@ -773,6 +1013,18 @@
 </div>
 
 </div>
+<div id="futureResponse-procs-all">
+  <div id="futureResponse,sinkRouteOutcome">
+  <dt><pre><span class="Keyword">proc</span> <a href="#futureResponse%2CsinkRouteOutcome"><span class="Identifier">futureResponse</span></a><span class="Other">(</span><span class="Identifier">response</span><span class="Other">:</span> <span class="Identifier">sink</span> <a href="router.html#RouteOutcome"><span class="Identifier">RouteOutcome</span></a><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span><a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span> {.
+    <span class="Identifier">inline</span><span class="Other">,</span> <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Return the existing future or wrap a completed route value for an async caller.
+
+  </dd>
+</div>
+
+</div>
 <div id="getCookie-procs-all">
   <div id="getCookie,HttpRequest,string">
   <dt><pre><span class="Keyword">proc</span> <a href="#getCookie%2CHttpRequest%2Cstring"><span class="Identifier">getCookie</span></a><span class="Other">(</span><span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span> <span class="Identifier">name</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">string</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
@@ -821,6 +1073,63 @@
 </div>
 
 </div>
+<div id="installErrorHandler-procs-all">
+  <div id="installErrorHandler,Router,ErrorAction">
+  <dt><pre><span class="Keyword">proc</span> <a href="#installErrorHandler%2CRouter%2CErrorAction"><span class="Identifier">installErrorHandler</span></a><span class="Other">(</span><span class="Identifier">router</span><span class="Other">:</span> <a href="router.html#Router"><span class="Identifier">Router</span></a><span class="Other">;</span> <span class="Identifier">action</span><span class="Other">:</span> <a href="router.html#ErrorAction"><span class="Identifier">ErrorAction</span></a><span class="Other">)</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Bind a recovery action and its public future-returning handler.
+
+  </dd>
+</div>
+
+</div>
+<div id="installHooks-procs-all">
+  <div id="installHooks,Router,sinkHookPlan">
+  <dt><pre><span class="Keyword">proc</span> <a href="#installHooks%2CRouter%2CsinkHookPlan"><span class="Identifier">installHooks</span></a><span class="Other">(</span><span class="Identifier">router</span><span class="Other">:</span> <a href="router.html#Router"><span class="Identifier">Router</span></a><span class="Other">;</span> <span class="Identifier">hooks</span><span class="Other">:</span> <span class="Identifier">sink</span> <a href="router.html#HookPlan"><span class="Identifier">HookPlan</span></a><span class="Other">)</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Bind generated hooks and precompose parameter-free middleware chains.
+
+  </dd>
+</div>
+
+</div>
+<div id="installNotFound-procs-all">
+  <div id="installNotFound,Router,InlineRoute">
+  <dt><pre><span class="Keyword">proc</span> <a href="#installNotFound%2CRouter%2CInlineRoute"><span class="Identifier">installNotFound</span></a><span class="Other">(</span><span class="Identifier">router</span><span class="Other">:</span> <a href="router.html#Router"><span class="Identifier">Router</span></a><span class="Other">;</span> <span class="Identifier">action</span><span class="Other">:</span> <a href="router.html#InlineRoute"><span class="Identifier">InlineRoute</span></a><span class="Other">)</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Keep both forms of the generated not-found handler for fallback dispatch.
+
+  </dd>
+</div>
+
+</div>
+<div id="installRoute-procs-all">
+  <div id="installRoute,RouteEntry,InlineRoute">
+  <dt><pre><span class="Keyword">proc</span> <a href="#installRoute%2CRouteEntry%2CInlineRoute"><span class="Identifier">installRoute</span></a><span class="Other">(</span><span class="Identifier">route</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="router.html#RouteEntry"><span class="Identifier">RouteEntry</span></a><span class="Other">;</span> <span class="Identifier">action</span><span class="Other">:</span> <a href="router.html#InlineRoute"><span class="Identifier">InlineRoute</span></a><span class="Other">)</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Pair a generated action with the public handler that returns a future. Replacing that handler disables the direct call for this entry.
+
+  </dd>
+</div>
+<div id="installRoute,RouteEntry,RouteHandler">
+  <dt><pre><span class="Keyword">proc</span> <a href="#installRoute%2CRouteEntry%2CRouteHandler"><span class="Identifier">installRoute</span></a><span class="Other">(</span><span class="Identifier">route</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="router.html#RouteEntry"><span class="Identifier">RouteEntry</span></a><span class="Other">;</span> <span class="Identifier">action</span><span class="Other">:</span> <a href="router.html#RouteHandler"><span class="Identifier">RouteHandler</span></a><span class="Other">)</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Install a future-returning route.
+
+  </dd>
+</div>
+
+</div>
 <div id="jsonResponse-procs-all">
   <div id="jsonResponse,int,string,seq[]">
   <dt><pre><span class="Keyword">proc</span> <a href="#jsonResponse%2Cint%2Cstring%2Cseq%5B%5D"><span class="Identifier">jsonResponse</span></a><span class="Other">(</span><span class="Identifier">code</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">;</span>
@@ -851,7 +1160,7 @@
     <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Simple logging middleware — echoes method+path, calls next, echoes status.
+    Log method and path, then the response status or error.
     
   </dd>
 </div>
@@ -936,6 +1245,19 @@
     
     Match the best content type from <tt class="docutils literal"><span class="pre"><span class="Identifier">available</span></span></tt> based on an Accept header. Returns &quot;&quot; if no match (406 Not Acceptable).
     
+  </dd>
+</div>
+
+</div>
+<div id="observeStatus-procs-all">
+  <div id="observeStatus,CpsFuture[HttpResponseBuilder],sinkT,StatusObserver[T]">
+  <dt><pre><span class="Keyword">proc</span> <a href="#observeStatus%2CCpsFuture%5BHttpResponseBuilder%5D%2CsinkT%2CStatusObserver%5BT%5D"><span class="Identifier">observeStatus</span></a><span class="Other">[</span><span class="Identifier">T</span><span class="Other">]</span><span class="Other">(</span><span class="Identifier">source</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span><a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span><span class="Other">;</span> <span class="Identifier">context</span><span class="Other">:</span> <span class="Identifier">sink</span> <span class="Identifier">T</span><span class="Other">;</span>
+                      <span class="Identifier">observer</span><span class="Other">:</span> <span class="Identifier">StatusObserver</span><span class="Other">[</span><span class="Identifier">T</span><span class="Other">]</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span>
+    <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span></pre></dt>
+  <dd>
+
+    Observe a downstream status once and forward the response unchanged. Ready successes return the original future. Errors are reported as 500 with the original exception. Own any data needed after suspension.
+
   </dd>
 </div>
 
@@ -1087,6 +1409,33 @@
     
     Strip query string from path: &quot;/foo?bar=1&quot; -&gt; &quot;/foo&quot;
     
+  </dd>
+</div>
+
+</div>
+<div id="pollHttpHandler-procs-all">
+  <div id="pollHttpHandler,HttpHandler,HttpRequest,HttpResponseBuilder">
+  <dt><pre><span class="Keyword">proc</span> <a href="#pollHttpHandler%2CHttpHandler%2CHttpRequest%2CHttpResponseBuilder"><span class="Identifier">pollHttpHandler</span></a><span class="Other">(</span><span class="Identifier">handler</span><span class="Other">:</span> <a href="types.html#HttpHandler"><span class="Identifier">HttpHandler</span></a><span class="Other">;</span> <span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span>
+                     <span class="Identifier">value</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span>
+    <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">ValueError</span><span class="Other">,</span> <span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span>
+                           <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Return nil with an inline value, otherwise retain the original future.
+
+  </dd>
+</div>
+
+</div>
+<div id="pollInlineHttpCall-procs-all">
+  <div id="pollInlineHttpCall,HttpHandler,HttpRequest">
+  <dt><pre><span class="Keyword">proc</span> <a href="#pollInlineHttpCall%2CHttpHandler%2CHttpRequest"><span class="Identifier">pollInlineHttpCall</span></a><span class="Other">(</span><span class="Identifier">handler</span><span class="Other">:</span> <a href="types.html#HttpHandler"><span class="Identifier">HttpHandler</span></a><span class="Other">;</span> <span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsPoll</span><span class="Other">[</span>
+    <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">Exception</span><span class="Other">,</span> <span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span>
+                           <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Only a known endpoint or bound layer can consume a direct await. Saved calls and arbitrary application closures retain their futures.
+
   </dd>
 </div>
 
@@ -1295,7 +1644,7 @@
   <dt><pre><span class="Keyword">proc</span> <a href="#serveStaticFile%2Cstring%2Cstring%2Cstring%2CHttpRequest%2Cint%2Cstring"><span class="Identifier">serveStaticFile</span></a><span class="Other">(</span><span class="Identifier">fsDir</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">;</span> <span class="Identifier">urlPrefix</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">;</span> <span class="Identifier">reqPath</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">;</span>
                      <span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a> <span class="Other">=</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">(</span><span class="Other">)</span><span class="Other">;</span> <span class="Identifier">maxAge</span><span class="Other">:</span> <span class="Identifier">int</span> <span class="Other">=</span> <span class="DecNumber">3600</span><span class="Other">;</span>
                      <span class="Identifier">fallbackFile</span><span class="Other">:</span> <span class="Identifier">string</span> <span class="Other">=</span> <span class="StringLit">&quot;&quot;</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span><a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span> {.
-    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">Exception</span><span class="Other">,</span> <span class="Identifier">IOError</span><span class="Other">,</span> <span class="Identifier">IOSelectorsException</span><span class="Other">]</span><span class="Other">,</span>
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RuntimeAffinityError</span><span class="Other">,</span> <span class="Identifier">Exception</span><span class="Other">,</span> <span class="Identifier">IOError</span><span class="Other">,</span> <span class="Identifier">IOSelectorsException</span><span class="Other">]</span><span class="Other">,</span>
     <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">,</span> <span class="Identifier">ReadDirEffect</span><span class="Other">,</span> <span class="Identifier">ReadIOEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
@@ -1364,6 +1713,32 @@
 </div>
 
 </div>
+<div id="startHttpHandler-procs-all">
+  <div id="startHttpHandler,HttpHandler,HttpRequest,HttpResponseBuilder,CpsFuture[HttpResponseBuilder]">
+  <dt><pre><span class="Keyword">proc</span> <a href="#startHttpHandler%2CHttpHandler%2CHttpRequest%2CHttpResponseBuilder%2CCpsFuture%5BHttpResponseBuilder%5D"><span class="Identifier">startHttpHandler</span></a><span class="Other">(</span><span class="Identifier">handler</span><span class="Other">:</span> <a href="types.html#HttpHandler"><span class="Identifier">HttpHandler</span></a><span class="Other">;</span> <span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span>
+                      <span class="Identifier">value</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">;</span>
+                      <span class="Identifier">pending</span><span class="Other">:</span> <span class="Keyword">var</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span><a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span><span class="Other">)</span> {.
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">ValueError</span><span class="Other">,</span> <span class="Identifier">Exception</span><span class="Other">,</span> <span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    A directly completed action leaves the caller's slot empty. Handlers outside our adapters still receive the ordinary asynchronous contract.
+
+  </dd>
+</div>
+<div id="startHttpHandler,ConnectionHandler,HttpRequest,HttpResponseBuilder,CpsFuture[HttpResponseBuilder]">
+  <dt><pre><span class="Keyword">proc</span> <a href="#startHttpHandler%2CConnectionHandler%2CHttpRequest%2CHttpResponseBuilder%2CCpsFuture%5BHttpResponseBuilder%5D"><span class="Identifier">startHttpHandler</span></a><span class="Other">(</span><span class="Identifier">handler</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="router.html#ConnectionHandler"><span class="Identifier">ConnectionHandler</span></a><span class="Other">;</span> <span class="Identifier">req</span><span class="Other">:</span> <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">;</span>
+                      <span class="Identifier">value</span><span class="Other">:</span> <span class="Keyword">var</span> <a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">;</span>
+                      <span class="Identifier">pending</span><span class="Other">:</span> <span class="Keyword">var</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span><a href="types.html#HttpResponseBuilder"><span class="Identifier">HttpResponseBuilder</span></a><span class="Other">]</span><span class="Other">)</span> {.
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">ValueError</span><span class="Other">,</span> <span class="Identifier">Exception</span><span class="Other">,</span> <span class="Identifier">CatchableError</span><span class="Other">,</span> <span class="Identifier">ValueError</span><span class="Other">,</span> <span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    The adapter publishes its router before entering user code. The router still applies the current settings and matches each request.
+
+  </dd>
+</div>
+
+</div>
 <div id="textResponse-procs-all">
   <div id="textResponse,int,string,seq[]">
   <dt><pre><span class="Keyword">proc</span> <a href="#textResponse%2Cint%2Cstring%2Cseq%5B%5D"><span class="Identifier">textResponse</span></a><span class="Other">(</span><span class="Identifier">code</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span> <span class="Identifier">body</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">;</span>
@@ -1416,6 +1791,36 @@
 
   </dl>
 </div>
+<div class="section" id="17">
+  <h1><a class="toc-backref" href="#17">Macros</a></h1>
+  <dl class="item">
+    <div id="compiledHandler-macros-all">
+  <div id="compiledHandler.m,HttpHandler">
+  <dt><pre><span class="Keyword">macro</span> <a href="#compiledHandler.m%2CHttpHandler"><span class="Identifier">compiledHandler</span></a><span class="Other">(</span><span class="Identifier">handler</span><span class="Other">:</span> <a href="types.html#HttpHandler"><span class="Identifier">HttpHandler</span></a><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">untyped</span></pre></dt>
+  <dd>
+
+    Bind a named CPS procedure as a standalone HTTP handler. This lets HTTP/1 consume a ready result directly. Calling the returned handler still gives you a future. Dynamic callback expressions run once.
+
+  </dd>
+</div>
+
+</div>
+<div id="fixedHandler-macros-all">
+  <div id="fixedHandler.m,Router,static[seq[]],untyped">
+  <dt><pre><span class="Keyword">macro</span> <a href="#fixedHandler.m%2CRouter%2Cstatic%5Bseq%5B%5D%5D%2Cuntyped"><span class="Identifier">fixedHandler</span></a><span class="Other">(</span><span class="Identifier">router</span><span class="Other">:</span> <a href="router.html#Router"><span class="Identifier">Router</span></a><span class="Other">;</span>
+                   <span class="Identifier">specs</span><span class="Other">:</span> <span class="Identifier">static</span><span class="Other">[</span><span class="Identifier">seq</span><span class="Other">[</span><span class="Other">(</span><span class="Identifier">string</span><span class="Other">,</span> <span class="Identifier">seq</span><span class="Other">[</span><a href="router.html#PathSegment"><span class="Identifier">PathSegment</span></a><span class="Other">]</span><span class="Other">)</span><span class="Other">]</span><span class="Other">]</span><span class="Other">;</span>
+                   <span class="Identifier">actions</span><span class="Other">:</span> <span class="Identifier">untyped</span> <span class="Other">=</span> <span class="Keyword">nil</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">untyped</span></pre></dt>
+  <dd>
+
+    Internal DSL helper. Pass the declarations in registration order when the handler owns a closed router. Use toHandler on mutable routers.
+
+  </dd>
+</div>
+
+</div>
+
+  </dl>
+</div>
 
   </div>
 </div>
@@ -1423,7 +1828,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-22 14:39:30 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-26 06:31:49 UTC</small>
       </div>
     </div>
   </div>

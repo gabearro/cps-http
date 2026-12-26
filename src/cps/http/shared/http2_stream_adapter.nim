@@ -8,6 +8,7 @@
 ## Write: data → connection-scoped HTTP/2 writer callback
 ## Read: internal buffer fed by processServerFrame via feedData()
 
+import std/deques
 import cps/runtime
 import cps/transform
 import cps/io/streams
@@ -24,6 +25,14 @@ type
     size: int
     future: CpsFuture[string]
 
+  AdapterInput = ref object
+    # Allocate input state only for streams that receive DATA or wait for
+    # reads. An ordinary completed request needs only its EOF flag.
+    bytes: string
+    first: int
+    readers: Deque[AdapterWaiter]
+    draining: bool
+
   Http2StreamAdapter* = ref object of AsyncStream
     streamId*: uint32
     sendHeadersProc*: AdapterSendHeadersProc
@@ -32,33 +41,68 @@ type
     responseHeadersSent*: bool
     responseHeadersFuture: CpsVoidFuture
     writeTail: CpsVoidFuture
-    readBuffer: string
-    readWaiters: seq[AdapterWaiter]
+    input: AdapterInput
     eofSignaled: bool
 
+proc inputState(a: Http2StreamAdapter): AdapterInput {.inline.} =
+  if a.input == nil: a.input = AdapterInput()
+  a.input
+
+proc remaining(q: AdapterInput): int {.inline.} =
+  q.bytes.len - q.first
+
+proc consume(q: AdapterInput, size: int): string =
+  let n = min(size, q.remaining)
+  if n <= 0: return ""
+  if n == q.bytes.len: return move(q.bytes)
+  result = q.bytes[q.first ..< q.first + n]
+  q.first += n
+  if q.first == q.bytes.len:
+    reset(q.bytes)
+    q.first = 0
+
+proc drainReaders(a: sink Http2StreamAdapter) =
+  # Retain this stream through callbacks that can detach it from its owner.
+  let q {.cursor.} = a.input
+  # A completion can synchronously queue more reads, deliver DATA or close
+  # the stream. Detach each waiter first and let this loop own the drain.
+  q.draining = true
+  try:
+    while q.readers.len > 0:
+      if q.remaining == 0 and not a.eofSignaled:
+        if not q.readers.peekFirst().future.finished: break
+        discard q.readers.popFirst()
+        continue
+      let waiter = q.readers.popFirst()
+      when compiles(waiter.future.tryClaimHandoff()) and
+           compiles(waiter.future.completeHandoff("")):
+        # Cancellation and byte transfer have a single winner.
+        if waiter.future.tryClaimHandoff():
+          waiter.future.completeHandoff(q.consume(waiter.size))
+      else:
+        # Older runtimes have no reservation API.
+        if not waiter.future.finished:
+          waiter.future.complete(q.consume(waiter.size))
+  finally:
+    q.draining = false
+
 proc tryWakeWaiters(a: Http2StreamAdapter) =
-  var i = 0
-  while i < a.readWaiters.len:
-    if a.eofSignaled and a.readBuffer.len == 0:
-      let fut = a.readWaiters[i].future
-      a.readWaiters.delete(i)
-      fut.complete("")
-    elif a.readBuffer.len > 0:
-      let waiter = a.readWaiters[i]
-      let toRead = min(waiter.size, a.readBuffer.len)
-      let data = a.readBuffer[0 ..< toRead]
-      a.readBuffer = a.readBuffer[toRead .. ^1]
-      a.readWaiters.delete(i)
-      waiter.future.complete(data)
-    else:
-      inc i
+  if a.input != nil and a.input.readers.len > 0 and not a.input.draining:
+    drainReaders(a)
 
 proc feedData*(a: Http2StreamAdapter, data: pointer, len: int) =
-  ## Retain borrowed DATA bytes once in the adapter's owning read buffer.
+  ## Own the full borrowed span before any callback can run.
   if len > 0:
-    let oldLen = a.readBuffer.len
-    a.readBuffer.setLen(oldLen + len)
-    copyMem(addr a.readBuffer[oldLen], data, len)
+    let q = a.inputState()
+    let unread = q.remaining
+    if q.first > 0 and q.first >= unread:
+      # Each byte moved can be charged to a byte already consumed.
+      if unread > 0: moveMem(addr q.bytes[0], addr q.bytes[q.first], unread)
+      q.bytes.setLen(unread)
+      q.first = 0
+    let oldLen = q.bytes.len
+    q.bytes.setLen(oldLen + len)
+    copyMem(addr q.bytes[oldLen], data, len)
   a.tryWakeWaiters()
 
 proc feedData*(a: Http2StreamAdapter, data: string) {.inline.} =
@@ -73,17 +117,25 @@ proc feedEof*(a: Http2StreamAdapter) =
 
 proc adapterRead(s: AsyncStream, size: int): CpsFuture[string] =
   let a = Http2StreamAdapter(s)
-  let fut = newCpsFuture[string]()
-  if a.readBuffer.len > 0:
-    let toRead = min(size, a.readBuffer.len)
-    let data = a.readBuffer[0 ..< toRead]
-    a.readBuffer = a.readBuffer[toRead .. ^1]
-    fut.complete(data)
-  elif a.eofSignaled:
-    fut.complete("")
-  else:
-    a.readWaiters.add(AdapterWaiter(size: size, future: fut))
-  result = fut
+  if a.input == nil and a.eofSignaled: return completedFuture("")
+  let q = a.inputState()
+  # Trim only cancelled ends. Newest-read cancellations must not pile up
+  # behind an older live reader, even if the peer sends no more bytes.
+  while q.readers.len > 0 and q.readers.peekFirst().future.finished:
+    discard q.readers.popFirst()
+  while q.readers.len > 1 and q.readers.peekLast().future.finished:
+    discard q.readers.popLast()
+  if q.readers.len == 0:
+    if q.remaining > 0:
+      when declared(completedFutureOwned):
+        return completedFutureOwned(q.consume(size))
+      else:
+        return completedFuture(q.consume(size))
+    if a.eofSignaled: return completedFuture("")
+  result = newCpsFuture[string]()
+  # Older readers imply either a drain in progress or no available data.
+  q.readers.addLast(AdapterWaiter(size: size, future: result))
+
 
 proc ensureAutoResponseHeaders(a: Http2StreamAdapter): CpsVoidFuture {.cps.} =
   if a.responseHeadersSent:
@@ -123,9 +175,11 @@ proc adapterWrite(s: AsyncStream, data: string): CpsVoidFuture {.cps.} =
 proc adapterClose(s: AsyncStream) =
   let a = Http2StreamAdapter(s)
   a.eofSignaled = true
-  if a.closeWriteProc != nil:
-    discard a.closeWriteProc(a.streamId)
-  a.tryWakeWaiters()
+  try:
+    if a.closeWriteProc != nil:
+      discard a.closeWriteProc(a.streamId)
+  finally:
+    a.tryWakeWaiters()
 
 proc newHttp2StreamAdapter*(streamId: uint32,
                             sendHeadersProc: AdapterSendHeadersProc,
@@ -140,8 +194,6 @@ proc newHttp2StreamAdapter*(streamId: uint32,
     responseHeadersSent: false,
     responseHeadersFuture: nil,
     writeTail: nil,
-    readBuffer: "",
-    readWaiters: @[],
     eofSignaled: false
   )
   result.readProc = adapterRead

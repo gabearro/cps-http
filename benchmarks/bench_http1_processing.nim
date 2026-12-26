@@ -1,4 +1,4 @@
-## Elapsed time and allocation counts per HTTP/1 connection workload.
+## Elapsed time, process CPU time and allocations per HTTP/1 workload.
 ##
 ## Run from the repository root with
 ##   nim c -r --mm:arc -d:release -d:nimAllocStats benchmarks/bench_http1_processing.nim
@@ -6,9 +6,10 @@
 ## This in-memory transport avoids network and load-generator overhead.
 ## It returns a prebuilt handler result so the timed path includes parsing,
 ## response framing and byte verification. The first six rows warm up the
-## cases. Each row gives the case, request count, nanoseconds and allocations.
+## cases. Each row gives the case, request count, elapsed nanoseconds,
+## allocation counts and total process CPU nanoseconds.
 import std/[monotimes, times, strutils]
-import cps/runtime
+import cps/eventloop
 import cps/io/streams
 import cps/http/server/[http1, types]
 when not defined(nimAllocStats):
@@ -57,14 +58,18 @@ proc run(n, group: int, verb, label: string, response: HttpResponseBuilder) =
     doAssert req.meth == verb and req.body == content
     cached
   let config = HttpServerConfig(initialReadBufferBytes: 8192)
+  let cpuStart = cpuTime()
   let started = getMonoTime()
   let before = getAllocStats()
   let finished = handleHttp1Connection(stream, config, handle)
+  # A long pipeline can yield to other work before consuming the group.
+  if not finished.finished: runCps(finished)
   let delta = getAllocStats() - before
   let elapsed = (getMonoTime() - started).inNanoseconds
+  let cpuNs = int64((cpuTime() - cpuStart) * 1e9)
   doAssert finished.finished and not finished.hasError()
   doAssert stream.closed and stream.remaining == 0 and stream.received == n
-  echo label, " ", n, " ", elapsed, " ", delta
+  echo label, " ", n, " ", elapsed, " ", delta, " cpuNs=", cpuNs
 
 proc suite(n: int) =
   run(n, 1, "GET", "empty", newResponse(200))

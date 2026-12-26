@@ -43,7 +43,6 @@ proc checkAnswer(resp: HttpResponse) =
 
 proc negotiate(peer: WebRtcStream, signaling: AsyncStream, host: string, port: int,
                path: string, headers: seq[(string, string)]): CpsFuture[WebRtcStream] {.cps.} =
-  defer: signaling.close()
   let offer = await peer.localDescription()
   let conn = Http1Connection(stream: signaling, reader: newBufferedReader(signaling),
                              host: host, port: port)
@@ -79,11 +78,15 @@ proc connectWebRtc*(signaling: AsyncStream, host: string, port: int,
     let headers = signalingHeaders(extraHeaders)
     peer = newWebRtcClient(iceServers, bindIp, label, publicOnly, candidateFilter, timeoutMs)
     let pending = negotiate(peer, signaling, host, port, path, headers)
-    # Cancellation can win on another worker after waitOpen returns but
-    # before the CPS frame publishes its result. Only success transfers ownership.
-    pending.addCallback(proc() =
-      if pending.hasError: peer.close())
-    result = withTimeout(pending, timeoutMs)
+    # The outer deadline can lose ownership even after negotiation succeeds.
+    # Older runtimes also leave the inner task running on explicit cancellation.
+    let opening = withTimeout(pending, timeoutMs)
+    opening.addCallback(proc() =
+      if opening.hasError:
+        signaling.close()
+        peer.close()
+        if not pending.finished: pending.cancel())
+    result = opening
   except CatchableError as err:
     peer.close()
     signaling.close()

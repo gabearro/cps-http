@@ -4,6 +4,7 @@ import std/tables
 import std/strutils
 import cps/quic/varint
 import ./qpack
+import ./private/incoming_queue
 
 const
   MasqueConnectUdpProtocol* = "connect-udp"
@@ -182,27 +183,7 @@ proc recvCapsule*(session: MasqueSession): MasqueCapsule =
   ## Receive capsule from the active transport.
   if session.isNil or session.incomingCapsules.len == 0:
     return MasqueCapsule(capsuleType: 0'u64, payload: @[])
-  result = session.incomingCapsules[0]
-  if result.payload.len > 0:
-    session.incomingCapsuleBytes = max(0, session.incomingCapsuleBytes - result.payload.len)
-  if session.incomingCapsules.len == 1:
-    session.incomingCapsules.setLen(0)
-  else:
-    session.incomingCapsules = session.incomingCapsules[1 .. ^1]
-
-proc enforceIncomingCapsuleLimits(session: MasqueSession) =
-  if session.isNil:
-    return
-  while session.incomingCapsules.len > 0 and
-      ((session.maxIncomingCapsules > 0 and session.incomingCapsules.len > session.maxIncomingCapsules) or
-       (session.maxIncomingCapsuleBytes > 0 and session.incomingCapsuleBytes > session.maxIncomingCapsuleBytes)):
-    let dropped = session.incomingCapsules[0].payload.len
-    if session.incomingCapsules.len == 1:
-      session.incomingCapsules.setLen(0)
-    else:
-      session.incomingCapsules = session.incomingCapsules[1 .. ^1]
-    if dropped > 0:
-      session.incomingCapsuleBytes = max(0, session.incomingCapsuleBytes - dropped)
+  result = takeIncoming(session.incomingCapsules, session.incomingCapsuleBytes)
 
 proc ingestCapsule*(session: MasqueSession, capsuleType: uint64, payload: openArray[byte]) =
   ## Parse and queue an incoming MASQUE capsule.
@@ -213,7 +194,8 @@ proc ingestCapsule*(session: MasqueSession, capsuleType: uint64, payload: openAr
   session.incomingCapsules.add MasqueCapsule(capsuleType: capsuleType, payload: @payload)
   if payload.len > 0:
     session.incomingCapsuleBytes += payload.len
-  session.enforceIncomingCapsuleLimits()
+  trimIncoming(session.incomingCapsules, session.incomingCapsuleBytes,
+               session.maxIncomingCapsules, session.maxIncomingCapsuleBytes)
 
 proc sendDatagram*(session: MasqueSession, contextId: uint64, payload: openArray[byte]) =
   ## Send datagram through the active transport.
@@ -227,27 +209,7 @@ proc recvDatagram*(session: MasqueSession): MasqueDatagram =
   ## Receive datagram from the active transport.
   if session.isNil or session.incomingDatagrams.len == 0:
     return MasqueDatagram(contextId: 0'u64, payload: @[])
-  result = session.incomingDatagrams[0]
-  if result.payload.len > 0:
-    session.incomingDatagramBytes = max(0, session.incomingDatagramBytes - result.payload.len)
-  if session.incomingDatagrams.len == 1:
-    session.incomingDatagrams.setLen(0)
-  else:
-    session.incomingDatagrams = session.incomingDatagrams[1 .. ^1]
-
-proc enforceIncomingDatagramLimits(session: MasqueSession) =
-  if session.isNil:
-    return
-  while session.incomingDatagrams.len > 0 and
-      ((session.maxIncomingDatagrams > 0 and session.incomingDatagrams.len > session.maxIncomingDatagrams) or
-       (session.maxIncomingDatagramBytes > 0 and session.incomingDatagramBytes > session.maxIncomingDatagramBytes)):
-    let dropped = session.incomingDatagrams[0].payload.len
-    if session.incomingDatagrams.len == 1:
-      session.incomingDatagrams.setLen(0)
-    else:
-      session.incomingDatagrams = session.incomingDatagrams[1 .. ^1]
-    if dropped > 0:
-      session.incomingDatagramBytes = max(0, session.incomingDatagramBytes - dropped)
+  result = takeIncoming(session.incomingDatagrams, session.incomingDatagramBytes)
 
 proc ingestDatagram*(session: MasqueSession, contextId: uint64, payload: openArray[byte]) =
   ## Parse and queue an incoming protocol datagram.
@@ -261,7 +223,8 @@ proc ingestDatagram*(session: MasqueSession, contextId: uint64, payload: openArr
   session.incomingDatagrams.add MasqueDatagram(contextId: contextId, payload: @payload)
   if payload.len > 0:
     session.incomingDatagramBytes += payload.len
-  session.enforceIncomingDatagramLimits()
+  trimIncoming(session.incomingDatagrams, session.incomingDatagramBytes,
+               session.maxIncomingDatagrams, session.maxIncomingDatagramBytes)
 
 proc closeSession*(session: MasqueSession) =
   ## Close session and release its owned resources.
@@ -297,15 +260,13 @@ proc popOutgoingCapsules*(session: MasqueSession): seq[MasqueCapsule] =
   ## Drain the MASQUE capsules waiting for transmission.
   if session.isNil:
     return @[]
-  result = session.outgoingCapsules
-  session.outgoingCapsules = @[]
+  result = move(session.outgoingCapsules)
 
 proc popOutgoingDatagrams*(session: MasqueSession): seq[MasqueDatagram] =
   ## Drain the MASQUE datagrams waiting for transmission.
   if session.isNil:
     return @[]
-  result = session.outgoingDatagrams
-  session.outgoingDatagrams = @[]
+  result = move(session.outgoingDatagrams)
 
 proc encodeCapsuleWire*(capsuleType: uint64, payload: openArray[byte]): seq[byte] =
   ## Encode capsule wire into its wire representation.

@@ -65,6 +65,7 @@
   requireMaskedIncoming*: bool ## true on server receive path (clients must mask)
   maxFrameBytes*: int
   maxMessageBytes*: int
+  maxFragments*: int         ## Data frames per message, zero for no limit.
   compressEnabled*: bool     ## permessage-deflate negotiated
   clientNoContextTakeover*: bool
   serverNoContextTakeover*: bool">WebSocket</a></li>
@@ -167,6 +168,10 @@
   <li><a class="reference" href="#setState%2CWebSocket%2CWsState" title="setState(ws: WebSocket; newState: WsState)">setState(ws: WebSocket; newState: WsState)</a></li>
 
 </ul>
+<ul class="simple nested-toc-section">validWsText
+  <li><a class="reference" href="#validWsText%2Cstring" title="validWsText(data: string): bool">validWsText(data: string): bool</a></li>
+
+</ul>
 
     </ul>
   </details>
@@ -199,6 +204,7 @@
   <span class="Identifier">requireMaskedIncoming</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">bool</span> <span class="Comment">## true on server receive path (clients must mask)</span>
   <span class="Identifier">maxFrameBytes</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">int</span>
   <span class="Identifier">maxMessageBytes</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">int</span>
+  <span class="Identifier">maxFragments</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">int</span>         <span class="Comment">## Data frames per message, zero for no limit.</span>
   <span class="Identifier">compressEnabled</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">bool</span>     <span class="Comment">## permessage-deflate negotiated</span>
   <span class="Identifier">clientNoContextTakeover</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">bool</span>
   <span class="Identifier">serverNoContextTakeover</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">bool</span></pre></dt>
@@ -482,6 +488,17 @@
 </div>
 
 </div>
+<div id="validWsText-procs-all">
+  <div id="validWsText,string">
+  <dt><pre><span class="Keyword">proc</span> <a href="#validWsText%2Cstring"><span class="Identifier">validWsText</span></a><span class="Other">(</span><span class="Identifier">data</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">bool</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Check UTF-8 scalar values per RFC 3629. Some Nim versions validate continuation bytes but admit overlong encodings or UTF-16 surrogates.
+
+  </dd>
+</div>
+
+</div>
 
   </dl>
 </div>
@@ -492,7 +509,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-08-31 16:23:49 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-26 06:32:30 UTC</small>
       </div>
     </div>
   </div>

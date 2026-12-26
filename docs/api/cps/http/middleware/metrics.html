@@ -146,9 +146,7 @@
     <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    <p>Create a middleware that records request count and latency metrics.</p>
-<p>The middleware measures the time taken by downstream handlers and records the method, path, and status code for each request.</p>
-
+    Measure the downstream request once, using the route pattern if present. Failed requests count as status 500. Query strings are excluded from paths.
     
   </dd>
 </div>
@@ -177,10 +175,10 @@
 <div id="record-procs-all">
   <div id="record,MetricsCollector,string,string,int,float">
   <dt><pre><span class="Keyword">proc</span> <a href="#record%2CMetricsCollector%2Cstring%2Cstring%2Cint%2Cfloat"><span class="Identifier">record</span></a><span class="Other">(</span><span class="Identifier">collector</span><span class="Other">:</span> <a href="metrics.html#MetricsCollector"><span class="Identifier">MetricsCollector</span></a><span class="Other">;</span> <span class="Identifier">meth</span><span class="Other">,</span> <span class="Identifier">pattern</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">;</span> <span class="Identifier">status</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span>
-            <span class="Identifier">durationMs</span><span class="Other">:</span> <span class="Identifier">float</span><span class="Other">)</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">KeyError</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+            <span class="Identifier">durationMs</span><span class="Other">:</span> <span class="Identifier">float</span><span class="Other">)</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    Record a completed request metric. Thread-safe.
+    Record a completed request metric. Updates to a route share the collector lock.
     
   </dd>
 </div>
@@ -208,7 +206,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-08-31 16:23:35 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-24 04:37:50 UTC</small>
       </div>
     </div>
   </div>

@@ -1,0 +1,3 @@
+nimTitle	incoming_queue	cps/http/shared/private/incoming_queue.html	module cps/http/shared/private/incoming_queue		0
+nim	takeIncoming	cps/http/shared/private/incoming_queue.html#takeIncoming,seq[T],int	proc takeIncoming[T](items: var seq[T]; total: var int): T		26
+nim	trimIncoming	cps/http/shared/private/incoming_queue.html#trimIncoming,seq[T],int,int,int	proc trimIncoming[T](items: var seq[T]; total: var int; maxCount, maxBytes: int)		36

@@ -13,6 +13,15 @@ import cps/concurrency/taskgroup
 import cps/io/tcp
 import cps/io/streams
 import cps/io/buffered
+import ./private/header_name
+
+when not declared(cpsAwaitVia):
+  template cpsAwaitVia(adapter: typed) {.pragma.}
+
+template callThrough(handler, request: untyped): untyped =
+  mixin pollInlineHttpCall
+  when declared(pollInlineHttpCall): pollInlineHttpCall(handler, request)
+  else: handler(request)
 
 type
   ByteView* = object
@@ -26,9 +35,15 @@ type
   HttpHeadersStorage = enum
     hhsRawHttp1, hhsPairs
 
+  # Cache short line lengths in the space before the pointer-aligned union.
+  # A zero length requests the ordinary scan, as do fields past this prefix.
+  Http1LineLengths* = array[7, uint8]
+    ## Lengths of leading HTTP/1 fields without CRLF. Zero means scan the line.
+
   HttpHeadersView* = object
     ## Allocation-free request-header view. HTTP/1 headers are scanned from
     ## the wire buffer; HTTP/2 and HTTP/3 share their decoder-owned field list.
+    lineLengths: Http1LineLengths
     case storage: HttpHeadersStorage
     of hhsRawHttp1:
       raw: ByteView
@@ -76,6 +91,7 @@ type
     maxWsMessageBytes*: int ## Per-request WebSocket message limit inherited from the server.
 
     ownedStorage: RequestOwnedStorage
+    replyInput: ByteView     # The HTTP/1 driver retains only these bytes through write completion.
 
   HttpResponseBuilder* = object
     statusCode*: int
@@ -86,7 +102,7 @@ type
     # behind a stable owner so copying the view also retains its backing store.
     bodyStorage: ref string
 
-  HttpHandler* = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.}
+  HttpHandler* {.cpsAwaitVia: callThrough.} = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.}
 
   HttpServerConfig* = object
     host*: string
@@ -162,7 +178,10 @@ proc view*(data: ptr UncheckedArray[char], start, len: int): ByteView {.inline.}
 
 proc toString*(v: ByteView): string =
   ## Materialize request bytes for storage beyond the handler lifetime.
-  result = newString(v.len)
+  when declared(newStringUninit):
+    result = newStringUninit(v.len)
+  else:
+    result = newString(v.len)
   if v.len > 0:
     copyMem(addr result[0], v.data, v.len)
 
@@ -174,17 +193,21 @@ proc `%`*(v: ByteView): JsonNode =
   ## Materialize only when an owning JSON string node is requested.
   %(v.toString())
 
+proc concatenate(a, b: ByteView): string {.inline.} =
+  when declared(newStringUninit):
+    result = newStringUninit(a.len + b.len)
+  else:
+    result = newString(a.len + b.len)
+  if a.len > 0: copyMem(addr result[0], a.data, a.len)
+  if b.len > 0: copyMem(addr result[a.len], b.data, b.len)
+
 proc `&`*(a: ByteView, b: string): string =
   ## Concatenate a borrowed view and owned string into new storage.
-  result = newStringOfCap(a.len + b.len)
-  for i in 0 ..< a.len: result.add a.data[i]
-  result.add b
+  concatenate(a, view(b))
 
 proc `&`*(a: string, b: ByteView): string =
   ## Concatenate an owned string and borrowed view into new storage.
-  result = newStringOfCap(a.len + b.len)
-  result.add a
-  for i in 0 ..< b.len: result.add b.data[i]
+  concatenate(view(a), b)
 
 proc setMethod*(req: var HttpRequest, value: sink string) {.inline.} =
   ## Replace the borrowed method with request-owned storage.
@@ -263,16 +286,12 @@ iterator pairs*(v: ByteView): (int, char) =
 proc `==`*(a, b: ByteView): bool {.inline.} =
   ## Compare two byte views without allocating.
   if a.len != b.len: return false
-  for i in 0 ..< a.len:
-    if a.data[i] != b.data[i]: return false
-  true
+  a.len == 0 or equalMem(addr a.data[0], addr b.data[0], a.len)
 
 proc `==`*(a: ByteView, b: string): bool {.inline.} =
   ## Compare a byte view with a string without materializing the view.
   if a.len != b.len: return false
-  for i in 0 ..< a.len:
-    if a.data[i] != b[i]: return false
-  true
+  a.len == 0 or equalMem(addr a.data[0], unsafeAddr b[0], a.len)
 
 proc `==`*(a: string, b: ByteView): bool {.inline.} =
   ## Compare a string with a byte view without materializing the view.
@@ -294,16 +313,19 @@ proc cmpIgnoreCase*(a: ByteView, b: string): int {.inline.} =
     if ac > bc: return 1
   cmp(a.len, b.len)
 
+proc equalIgnoreAsciiCase[A, B: ByteView | string](a: A, b: B): bool {.inline.} =
+  if a.len != b.len: return false
+  for i in 0 ..< a.len:
+    if toLowerAscii(a[i]) != toLowerAscii(b[i]): return false
+  true
+
 proc eqCaseInsensitive*(a: ByteView, b: string): bool {.inline.} =
   ## Test borrowed bytes and a string for ASCII case-insensitive equality.
-  a.len == b.len and a.cmpIgnoreCase(b) == 0
+  equalIgnoreAsciiCase(a, b)
 
 proc eqCaseInsensitive*(a, b: ByteView): bool {.inline.} =
   ## Test two borrowed views for ASCII case-insensitive equality.
-  if a.len != b.len: return false
-  for i in 0 ..< a.len:
-    if toLowerAscii(a.data[i]) != toLowerAscii(b.data[i]): return false
-  true
+  equalIgnoreAsciiCase(a, b)
 
 proc startsWith*(v: ByteView, prefix: string): bool {.inline.} =
   ## Test whether a borrowed view starts with `prefix`.
@@ -353,6 +375,12 @@ proc rawHttp1Headers*(raw: ByteView, count: int): HttpHeadersView {.inline.} =
   ## Construct a header view over an HTTP/1 wire block.
   HttpHeadersView(storage: hhsRawHttp1, raw: raw, rawCount: count)
 
+proc rawHttp1Headers*(raw: ByteView, count: int,
+                      lengths: Http1LineLengths): HttpHeadersView {.inline.} =
+  ## The parser has already located the first few CRLF boundaries.
+  result = rawHttp1Headers(raw, count)
+  result.lineLengths = lengths
+
 proc sharedHeaders*(pairs: openArray[(string, string)]): HttpHeadersView {.inline.} =
   ## Construct a view over decoder-owned HTTP/2 or HTTP/3 header pairs.
   var visible = 0
@@ -373,28 +401,38 @@ proc len*(headers: HttpHeadersView): int {.inline.} =
   of hhsRawHttp1: headers.rawCount
   of hhsPairs: headers.pairCount
 
+iterator rawHeaderLines(headers: HttpHeadersView): tuple[first, last: int] =
+  let raw = headers.raw
+  var pos = 0
+  var index = 0
+  while pos < raw.len:
+    let size = if index < headers.lineLengths.len: int(headers.lineLengths[index]) else: 0
+    var stop: int
+    if size != 0 and size <= raw.len - pos:
+      stop = pos + size
+    else:
+      stop = raw.find("\r\n", pos)
+      if stop < 0: stop = raw.len
+    yield (pos, stop)
+    pos = stop + 2
+    inc index
+
+proc rawHeaderValue(raw: ByteView, colon, stop: int): ByteView {.inline.} =
+  var first = colon + 1
+  var last = stop
+  while first < last and raw[first] in {' ', '\t'}: inc first
+  while last > first and raw[last - 1] in {' ', '\t'}: dec last
+  raw[first ..< last]
+
 iterator items*(headers: HttpHeadersView): HttpHeaderView =
   ## Iterate visible headers as borrowed name/value views.
   case headers.storage
   of hhsRawHttp1:
-    var pos = 0
-    while pos < headers.raw.len:
-      var lineEnd = headers.raw.find("\r\n", pos)
-      if lineEnd < 0: lineEnd = headers.raw.len
-      var colon = pos
-      while colon < lineEnd and headers.raw[colon] != ':': inc colon
-      if colon < lineEnd:
-        var valueStart = colon + 1
-        while valueStart < lineEnd and headers.raw[valueStart] in {' ', '\t'}:
-          inc valueStart
-        var valueEnd = lineEnd
-        while valueEnd > valueStart and headers.raw[valueEnd - 1] in {' ', '\t'}:
-          dec valueEnd
-        yield (
-          headers.raw[pos .. colon - 1],
-          headers.raw[valueStart .. valueEnd - 1]
-        )
-      pos = lineEnd + 2
+    for (first, last) in rawHeaderLines(headers):
+      var colon = first
+      while colon < last and headers.raw[colon] != ':': inc colon
+      if colon < last:
+        yield (headers.raw[first ..< colon], rawHeaderValue(headers.raw, colon, last))
   of hhsPairs:
     for i in 0 ..< headers.pairsLen:
       let name {.cursor.} = headers.pairsData[i][0]
@@ -410,37 +448,164 @@ proc `[]`*(headers: HttpHeadersView, index: int): HttpHeaderView =
     inc i
   raise newException(IndexDefect, "header index out of bounds")
 
+when declared(completeOwned):
+  proc complete*(fut: CpsFuture[HttpResponseBuilder],
+                 val: sink HttpResponseBuilder) {.inline.} =
+    ## Publish a response when the application finishes its own future.
+    ## A last use transfers its header list; retained values remain independent.
+    fut.completeOwned(val)
+
 proc clearBody*(resp: var HttpResponseBuilder) {.inline.} =
   ## Release this response's ownership without changing other copies.
   resp.body = ByteView()
   resp.bodyStorage = nil
+
+when declared(isUniqueRef):
+  # One spare on the thread, shared by all connections. Bound idle
+  # memory independently of request size and concurrent connection count.
+  const SpareBodyLimit = 8 * 1024
+  type BodyCleanup = enum bcUnused, bcRegistered, bcReleased
+  var
+    spareBody {.threadvar.}: ref string
+    bodyCleanup {.threadvar.}: BodyCleanup
+
+  proc dropBodySlot() {.gcsafe, raises: [].} =
+    # Do not keep another reply from a later application cleanup hook.
+    bodyCleanup = bcReleased
+    spareBody = nil
+
+  proc keepStorage(storage: var ref string, fromFuture: static bool = false): bool {.inline.} =
+    if storage == nil or spareBody != nil or bodyCleanup == bcReleased: return false
+    # A callback may be unwinding while its result is written. Keep
+    # one small candidate without changing any bytes. The next producer
+    # checks ownership again before it can modify that storage.
+    let unique = isUniqueRef(storage)
+    when not fromFuture:
+      if not unique: return false
+    when compiles(storage[].capacity):
+      if storage[].capacity > SpareBodyLimit:
+        if not unique: return false
+        storage[] = ""
+    else:
+      if not unique: return false
+      storage[] = ""
+    when declared(onThreadDestruction):
+      if bodyCleanup == bcUnused:
+        bodyCleanup = bcRegistered
+        onThreadDestruction(dropBodySlot)
+    spareBody = move(storage)
+    true
+
+  proc recycleBody*(resp: var HttpResponseBuilder) {.inline.} =
+    ## After the last write, keep at most one spare owner per thread.
+    ## Cap its spare capacity at 8 KiB. Release large buffers immediately
+    ## and leave bodies retained by middleware or other callers untouched.
+    if keepStorage(resp.bodyStorage): resp.body = ByteView()
+
+  when declared(readBorrowed):
+    proc releaseWritten*(response: var CpsFuture[HttpResponseBuilder]) {.inline.} =
+      ## Give up the driver's reference after a successful write. Never
+      ## change a published result. A new response can reuse the storage
+      ## only once the old future and every copy have released it.
+      if response != nil and spareBody == nil and response.isLocalFast and
+          response.finished and not response.hasError:
+        var storage = response.readBorrowed().bodyStorage
+        response = nil
+        discard keepStorage(storage, true)
+
+proc bodyOwner(): ref string {.inline.} =
+  when declared(isUniqueRef):
+    if spareBody != nil:
+      if isUniqueRef(spareBody):
+        result = move(spareBody)
+        result[].setLen(0)
+      else:
+        spareBody = nil
+  if result == nil: new(result)
 
 proc setBody*(resp: var HttpResponseBuilder, body: sink string) {.inline.} =
   ## Replace the body. Published storage may still be shared by other copies.
   if body.len == 0:
     resp.clearBody()
   else:
-    var storage: ref string
-    new(storage)
+    let storage = bodyOwner()
     storage[] = body
     resp.bodyStorage = storage
-    resp.body = view(resp.bodyStorage[])
+    resp.body = view(storage[])
+
+proc copyBody*(resp: var HttpResponseBuilder, body: ByteView) {.inline.} =
+  ## Make an owned copy of a view before exposing the response to a caller
+  ## that can retain it. The source may be a slice of this response itself.
+  if body.len <= 0:
+    resp.clearBody()
+    return
+  let storage = bodyOwner()
+  when compiles(storage[].capacity):
+    if storage[].capacity >= body.len:
+      storage[].setLen(body.len)
+      copyMem(addr storage[][0], body.data, body.len)
+    else:
+      storage[] = body.toString()
+  else:
+    storage[] = body.toString()
+  resp.bodyStorage = storage
+  resp.body = view(storage[])
 
 proc newResponse*(statusCode: int, body: sink string = "",
-                  headers: seq[(string, string)] = @[]): HttpResponseBuilder =
+                  headers: sink seq[(string, string)] = @[]): HttpResponseBuilder =
   ## Create a response that owns its body across copies and asynchronous writes.
   result = HttpResponseBuilder(statusCode: statusCode, headers: headers)
   if body.len > 0:
     result.setBody(body)
 
 proc newResponse*(statusCode: int, body: ByteView,
-                  headers: seq[(string, string)] = @[]): HttpResponseBuilder =
+                  headers: sink seq[(string, string)] = @[]): HttpResponseBuilder =
   ## Create a response that borrows its body through write completion.
   HttpResponseBuilder(
     statusCode: statusCode,
     headers: headers,
     body: body,
     control: rcNone)
+
+# A sink is a distinct parameter type on a procedure value. Keep the
+# original types selectable by callers that store a constructor. Ordinary
+# calls prefer the concrete overloads above and can transfer temporaries.
+proc newResponse*[H: seq[(string, string)]](statusCode: int, body: sink string,
+                                            headers: H): HttpResponseBuilder =
+  ## Build an owned response using the original header parameter type.
+  result = newResponse(statusCode, body)
+  result.headers = headers
+
+proc newResponse*[H: seq[(string, string)]](statusCode: int, body: ByteView,
+                                            headers: H): HttpResponseBuilder =
+  ## Build a borrowed response using the original header parameter type.
+  result = newResponse(statusCode, body)
+  result.headers = headers
+
+proc hasReplyInput*(req: HttpRequest): bool {.inline.} =
+  ## Whether the connection has offered request bytes through write completion.
+  req.replyInput.len > 0
+
+proc retainReplyInput*(req: var HttpRequest, bytes: ByteView) {.inline.} =
+  ## The connection driver keeps this input unchanged until the write settles.
+  ## Only a handler running under that driver may borrow from it for a reply.
+  req.replyInput = bytes
+
+proc inReplyInput*(req: HttpRequest, body: ByteView): bool {.inline.} =
+  ## Test the actual retained range. A decoded parameter or a replacement
+  ## body need not point into the connection's request buffer.
+  let input = req.replyInput
+  if body.len <= 0 or body.len > input.len: return false
+  let base = cast[uint](input.data)
+  let start = cast[uint](body.data)
+  start >= base and start - base <= uint(input.len - body.len)
+
+proc newResponse*(req: HttpRequest, statusCode: int,
+                  body: ByteView): HttpResponseBuilder {.inline.} =
+  ## Borrow an input slice through the write. Own any other nonempty view.
+  if body.len <= 0 or req.inReplyInput(body): return newResponse(statusCode, body)
+  result.statusCode = statusCode
+  result.copyBody(body)
 
 proc passRouteResponse*(headers: seq[(string, string)] = @[]): HttpResponseBuilder =
   ## Internal control response used by router `pass()`.
@@ -471,30 +636,50 @@ proc handledResponse*(): HttpResponseBuilder =
 
 proc eqCaseInsensitive*(a, b: string): bool {.inline.} =
   ## Zero-allocation case-insensitive string comparison.
-  if a.len != b.len: return false
-  for i in 0 ..< a.len:
-    if toLowerAscii(a[i]) != toLowerAscii(b[i]): return false
-  true
+  equalIgnoreAsciiCase(a, b)
 
 proc ensureContext*(req: var HttpRequest) {.inline.} =
   ## Lazily allocate the context table on first use.
   if req.context.isNil:
     req.context = newTable[string, string]()
 
-proc getHeader*(req: HttpRequest, name: string): ByteView =
-  ## Return a request header by case-insensitive name.
+template findHeader(req: HttpRequest, name: string): untyped =
+  template matches(key: untyped): bool =
+    when name is static[string]:
+      when name.len <= 32: matchesLiteral(key, name)
+      else: eqCaseInsensitive(key, name)
+    else:
+      eqCaseInsensitive(key, name)
   if not req.ownedStorage.isNil:
     # Re-derive the pointer from the retained owner. This also keeps manually
     # constructed requests sound when ARC chooses to copy an aggregate while
     # passing it through a closure.
     for i in 0 ..< req.ownedStorage.headers.len:
-      if eqCaseInsensitive(req.ownedStorage.headers[i][0], name):
+      if matches(req.ownedStorage.headers[i][0]):
         return view(req.ownedStorage.headers[i][1])
     return ByteView()
+  if req.headers.storage == hhsRawHttp1:
+    # The requested length predicts the only possible colon position.
+    # Skip value trimming for fields the caller is not looking up.
+    let raw = req.headers.raw
+    for (first, last) in rawHeaderLines(req.headers):
+      if name.len < last - first and raw[first + name.len] == ':' and
+          matches(raw[first ..< first + name.len]) and
+          ':' notin name:
+        return rawHeaderValue(raw, first + name.len, last)
+    return ByteView()
   for (k, v) in req.headers:
-    if eqCaseInsensitive(k, name):
+    if matches(k):
       return v
   return ByteView()
+
+proc getHeader*(req: HttpRequest, name: string): ByteView =
+  ## Return a request header by case-insensitive name.
+  findHeader(req, name)
+
+proc getHeader*(req: HttpRequest, name: static[string]): ByteView =
+  ## Precompute the ASCII case mask for a literal field name.
+  findHeader(req, name)
 
 proc getResponseHeader*(resp: HttpResponseBuilder, name: string): string =
   ## Return a response header by case-insensitive name.
@@ -506,20 +691,37 @@ proc getResponseHeader*(resp: HttpResponseBuilder, name: string): string =
 const headerTokenChars = {'!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^',
                           '_', '`', '|', '~'} + Digits + Letters
 
+# Compile the RFC token grammar once. Byte indexing avoids shifting
+# a set membership mask for each character of every field and trailer.
+const tokenByte = block:
+  var valid: array[char, bool]
+  for ch in headerTokenChars: valid[ch] = true
+  valid
+
 proc isValidHeaderName*(name: string): bool =
   ## RFC token validation for header names.
   if name.len == 0:
     return false
   for c in name:
-    if c notin headerTokenChars:
+    if not tokenByte[c]:
       return false
   true
+
+proc http1FieldNameLength*(line: ByteView): int {.inline.} =
+  ## Return the length of the initial token followed by a colon, or zero.
+  ## Validate as we find the separator, including on trailer fields.
+  for i in 0 ..< line.len:
+    let ch = line.data[i]
+    if not tokenByte[ch]:
+      if ch == ':': return i
+      return 0
+  0
 
 proc isValidHeaderName*(name: ByteView): bool =
   ## Validate a borrowed header name as an RFC token.
   if name.len == 0: return false
   for c in name:
-    if c notin headerTokenChars: return false
+    if not tokenByte[c]: return false
   true
 
 proc isValidLowercaseHeaderName*(name: string): bool =
@@ -527,30 +729,47 @@ proc isValidLowercaseHeaderName*(name: string): bool =
   if name.len == 0:
     return false
   for c in name:
-    if c notin headerTokenChars or c in {'A' .. 'Z'}:
+    if not tokenByte[c] or c in {'A' .. 'Z'}:
       return false
   true
 
-proc isValidHeaderValue*(value: string): bool =
-  ## Strict header value validation: rejects CR/LF and control chars (except HTAB).
-  for c in value:
-    if c == '\r' or c == '\n':
-      return false
-    if c == '\0':
-      return false
-    if ord(c) < 0x20 and c != '\t':
-      return false
-    if ord(c) == 0x7F:
-      return false
-  true
+proc validFieldBytes(value: ByteView | string): bool {.inline.} =
+  # HTAB is the only allowed control byte below space. Combining the
+  # tests with bitwise operations lets the compiler check bytes in parallel.
+  var invalid = 0'u8
+  template check(i: int) =
+    let c = value[i]
+    let control = uint8(c < ' ') and uint8(c != '\t')
+    invalid = invalid or control or uint8(c == '\x7f')
+  const width = 16
+  if value.len < width:
+    for i in 0 ..< value.len: check(i)
+  else:
+    # Validate complete blocks. The tail may repeat bytes but all loads
+    # are in bounds, including an unaligned field ending at a page edge.
+    let stop = value.len - value.len mod width
+    for i in 0 ..< stop: check(i)
+    if stop < value.len:
+      for i in 0 ..< width: check(value.len - width + i)
+  invalid == 0
 
 proc isValidHeaderValue*(value: ByteView): bool =
-  ## Validate borrowed header bytes without materializing a string.
-  for c in value:
-    if c == '\r' or c == '\n' or c == '\0': return false
-    if ord(c) < 0x20 and c != '\t': return false
-    if ord(c) == 0x7F: return false
-  true
+  ## Validate a borrowed field without copying it. Check one block at a
+  ## time so a bad byte in a long field can stop the scan early.
+  const BlockSize = 128
+  var remaining = value
+  while remaining.len > BlockSize:
+    if not validFieldBytes(view(remaining.data, BlockSize)): return false
+    remaining = view(remaining.data, BlockSize, remaining.len - BlockSize)
+  validFieldBytes(remaining)
+
+proc isValidHeaderValue*(value: string): bool =
+  ## Apply the same field value rules to owned and borrowed bytes.
+  when nimvm:
+    # Constant expressions cannot dereference a pointer-backed view.
+    validFieldBytes(value)
+  else:
+    isValidHeaderValue(view(value))
 
 proc validateHeaderPair*(name, value: ByteView): bool =
   ## Validate a borrowed header name/value pair.

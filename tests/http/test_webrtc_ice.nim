@@ -67,7 +67,7 @@ proc gatherWithLoss() =
   server.bindAddr("127.0.0.1", 0)
   other.bindAddr("127.0.0.1", 0)
   var requests: seq[string]
-  server.onRecvBurst(1500, 4, proc(data: string, sa: Sockaddr_storage, length: SockLen) =
+  server.onRecv(1500, proc(data: string, sa: Sockaddr_storage, length: SockLen) =
     let (ip, port) = extractEndpoint(cast[ptr SockAddr](unsafeAddr sa), length)
     let msg = decodeStun(data)
     doAssert msg.kind == StunRequest and msg.username.len == 0

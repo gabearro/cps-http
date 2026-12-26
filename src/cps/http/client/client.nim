@@ -101,79 +101,78 @@ proc newConnectionPool*(maxPerHost: int = 6,
     maxIdleSeconds: maxIdleSeconds
   )
 
+proc closeRemoved(conn: Http1Connection, firstError: var ref CatchableError) =
+  # A detached batch must be drained even if one transport fails to close.
+  try:
+    conn.stream.close()
+  except CatchableError as err:
+    if firstError == nil: firstError = err
+
 proc evictExpired*(pool: ConnectionPool) =
   ## Remove connections that have been idle longer than maxIdleSeconds.
   let now = epochTime()
-  var keysToDelete: seq[PoolKey]
+  var empty: seq[PoolKey]
+  var expired: seq[Http1Connection]
   for key, conns in pool.connections.mpairs:
-    var i = 0
-    while i < conns.len:
+    var kept = 0
+    for i in 0 ..< conns.len:
       if now - conns[i].lastUsed > pool.maxIdleSeconds:
-        # Close the expired connection
-        conns[i].conn.stream.close()
-        conns.delete(i)
+        expired.add(move(conns[i].conn))
       else:
-        inc i
-    if conns.len == 0:
-      keysToDelete.add key
-  for key in keysToDelete:
+        if kept != i: conns[kept] = move(conns[i])
+        inc kept
+    conns.setLen(kept)
+    if kept == 0: empty.add key
+  for key in empty:
     pool.connections.del(key)
+  # A close hook may add or remove any host. No table borrow survives it.
+  var firstError: ref CatchableError
+  for conn in expired:
+    closeRemoved(conn, firstError)
+  if firstError != nil: raise firstError
 
 proc acquire*(pool: ConnectionPool, key: PoolKey): Option[Http1Connection] =
-  ## Try to acquire an idle connection for the given key.
-  ## Evicts expired connections while searching.
-  ## Returns none if no idle connection is available.
+  ## Take the newest usable connection, removing expired or closed entries.
   let now = epochTime()
-  if key notin pool.connections:
-    return none(Http1Connection)
+  while true:
+    var expired: Http1Connection
+    pool.connections.withValue(key, conns):
+      while conns[].len > 0:
+        var pc = conns[].pop()
+        if now - pc.lastUsed > pool.maxIdleSeconds:
+          expired = move(pc.conn)
+          break
+        if not pc.conn.stream.closed:
+          result = some(move(pc.conn))
+          break
+      if conns[].len == 0: pool.connections.del(key)
+    if expired == nil: return
+    # Reacquire the bucket after a user-defined close hook.
+    expired.stream.close()
 
-  var conns = pool.connections[key]
-  while conns.len > 0:
-    let pc = conns[conns.len - 1]  # Take from the end (most recently used)
-    conns.setLen(conns.len - 1)
-    if now - pc.lastUsed > pool.maxIdleSeconds:
-      # Expired — close and skip
-      pc.conn.stream.close()
-      continue
-    if pc.conn.stream.closed:
-      # Already closed — skip
-      continue
-    # Found a usable connection
-    if conns.len == 0:
-      pool.connections.del(key)
-    else:
-      pool.connections[key] = conns
-    return some(pc.conn)
-
-  # All connections were expired or closed
-  pool.connections.del(key)
-  return none(Http1Connection)
+proc appendIdle(conns: var seq[PooledConnection], pc: sink PooledConnection,
+                limit: int): Http1Connection =
+  if conns.len == 0 or conns.len < limit:
+    conns.add(move(pc))
+  else:
+    # The public sequence is oldest first. Move each survivor at most once.
+    result = move(conns[0].conn)
+    for i in 1 ..< conns.len:
+      conns[i - 1] = move(conns[i])
+    conns[^1] = move(pc)
 
 proc release*(pool: ConnectionPool, key: PoolKey, conn: Http1Connection) =
-  ## Return a connection to the pool for reuse.
-  ## If the pool for this host is full, close the oldest connection.
-  if conn.stream.closed:
-    return  # Don't pool closed connections
-
-  let pc = PooledConnection(conn: conn, lastUsed: epochTime())
-
-  if key notin pool.connections:
-    pool.connections[key] = @[pc]
-    return
-
-  var conns = pool.connections[key]
-  if conns.len >= pool.maxPerHost:
-    # Pool full — close the oldest (first) connection and add new one
-    conns[0].conn.stream.close()
-    conns.delete(0)
-  conns.add(pc)
-  pool.connections[key] = conns
+  ## Return a connection to the pool for reuse, evicting the oldest if full.
+  if conn.stream.closed: return
+  var pc = PooledConnection(conn: conn, lastUsed: epochTime())
+  let removed = appendIdle(pool.connections.mgetOrPut(key, @[]),
+                           move(pc), pool.maxPerHost)
+  if removed != nil: removed.stream.close()
 
 proc poolSize*(pool: ConnectionPool, key: PoolKey): int =
   ## Return the number of idle connections for the given key.
-  if key in pool.connections:
-    return pool.connections[key].len
-  return 0
+  pool.connections.withValue(key, conns):
+    result = conns[].len
 
 proc totalPoolSize*(pool: ConnectionPool): int =
   ## Return the total number of idle connections across all hosts.
@@ -181,11 +180,13 @@ proc totalPoolSize*(pool: ConnectionPool): int =
     result += conns.len
 
 proc closeAll*(pool: ConnectionPool) =
-  ## Close all pooled connections and clear the pool.
-  for key, conns in pool.connections:
+  ## Close the connections held on entry. Reentrant releases start a new pool.
+  let removed = move(pool.connections)
+  var firstError: ref CatchableError
+  for conns in removed.values:
     for pc in conns:
-      pc.conn.stream.close()
-  pool.connections.clear()
+      closeRemoved(pc.conn, firstError)
+  if firstError != nil: raise firstError
 
 proc newHttpsClient*(preferHttp2: bool = true,
                      preferHttp3: bool = false,

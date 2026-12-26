@@ -10,7 +10,13 @@ permissions:
 
 jobs:
   test:
+    strategy:
+      fail-fast: false
+      matrix:
+        mm: [arc, orc, atomicArc]
     runs-on: ubuntu-latest
+    env:
+      CPS_TEST_MM: ${{ matrix.mm }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -40,3 +46,9 @@ jobs:
           nimble setup -y
       - name: Exercise WebRTC data channels, signaling and worker threads on loopback
         run: nimble testWebRtc -y
+      - name: Check WebSocket interoperability with an independent Python peer
+        run: |
+          python3 -m venv "$RUNNER_TEMP/websocket-test"
+          source "$RUNNER_TEMP/websocket-test/bin/activate"
+          python -m pip install --only-binary=:all: websockets==15.0.1
+          nim c -r --mm:atomicArc --threads:on tests/http/test_ws.nim

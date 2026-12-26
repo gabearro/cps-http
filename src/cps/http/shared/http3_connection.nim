@@ -4,6 +4,7 @@ import std/[tables, strutils, sets]
 import cps/quic/varint
 import ./http3
 import ./qpack
+from ./qpack {.all.} as qpackStorage import trimDynamicTable
 import ./webtransport
 import ./masque
 
@@ -269,10 +270,6 @@ proc clampSettingToInt(value: uint64): int {.inline.} =
     return high(int)
   int(value)
 
-proc qpackDynamicTableBytes(table: openArray[QpackHeaderField]): int =
-  for field in table:
-    result += field.name.len + field.value.len + 32
-
 proc applyLocalQpackLimits(conn: Http3Connection) =
   if conn.isNil or conn.qpackDecoder.isNil:
     return
@@ -284,9 +281,7 @@ proc applyLocalQpackLimits(conn: Http3Connection) =
   if conn.qpackDecoder.blockedStreams > conn.qpackDecoder.blockedStreamsLimit:
     conn.qpackDecoder.blockedStreams = conn.qpackDecoder.blockedStreamsLimit
 
-  while conn.qpackDecoder.dynamicTable.len > 0 and
-      qpackDynamicTableBytes(conn.qpackDecoder.dynamicTable) > conn.qpackDecoder.maxTableCapacity:
-    conn.qpackDecoder.dynamicTable.setLen(conn.qpackDecoder.dynamicTable.len - 1)
+  trimDynamicTable(conn.qpackDecoder.dynamicTable, conn.qpackDecoder.maxTableCapacity)
 
 proc validateLocalSettingValue(settingId: uint64, value: uint64) =
   case settingId
@@ -361,9 +356,7 @@ proc applyPeerQpackLimits(conn: Http3Connection) =
   if conn.qpackEncoder.blockedStreams > conn.qpackEncoder.blockedStreamsLimit:
     conn.qpackEncoder.blockedStreams = conn.qpackEncoder.blockedStreamsLimit
 
-  while conn.qpackEncoder.dynamicTable.len > 0 and
-      qpackDynamicTableBytes(conn.qpackEncoder.dynamicTable) > conn.qpackEncoder.maxTableCapacity:
-    conn.qpackEncoder.dynamicTable.setLen(conn.qpackEncoder.dynamicTable.len - 1)
+  trimDynamicTable(conn.qpackEncoder.dynamicTable, conn.qpackEncoder.maxTableCapacity)
 
 proc drainQpackEncoderStreamData*(conn: Http3Connection): seq[byte] =
   ## Drain QPACK encoder-stream bytes ready for transmission.

@@ -108,34 +108,39 @@ proc responder(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.cps.} =
 
 proc serveOnce(server: HttpServer): CpsVoidFuture {.cps.} =
   let conn = await server.listener.accept()
-  defer: conn.close()
-  await serverHttp.handleHttp1Connection(conn, server.config, server.handler)
+  try:
+    await serverHttp.handleHttp1Connection(conn, server.config, server.handler)
+  finally:
+    conn.close()
 
 proc exchange(): CpsVoidFuture {.cps.} =
   let server = newHttpServer(responder, host = Loopback, port = 0, deferAcceptSeconds = 0,
                              maxRequestBodySize = MaxWebRtcSdpBytes)
   server.bindAndListen()
-  defer:
+  try:
+    let served = serveOnce(server)
+    let signal = await tcpConnect(Loopback, server.getPort())
+    let client = await signal.connectWebRtc(Loopback, server.getPort(), "/signal",
+      extraHeaders = @[("X-Example", "yes")], bindIp = Loopback, label = "binary",
+      publicOnly = false, candidateFilter = allowLoopback, timeoutMs = 10_000)
+    try:
+      await served
+      doAssert signal.closed and accepted != nil
+      await accepted.waitOpen()
+      doAssert accepted.label == "binary" and accepted.remoteIp == Loopback
+      doAssert client.remoteIp == Loopback and client.remotePort > 0
+      let payload = repeat("\x00\x01\xff\xfe", 8192)
+      await client.write(payload)
+      let received = await newBufferedReader(accepted).readExact(payload.len)
+      doAssert received == payload
+      await accepted.write("ok")
+      let ack = await newBufferedReader(client).readExact(2)
+      doAssert ack == "ok"
+    finally:
+      client.close()
+  finally:
     server.stop()
-    accepted.close()
-  let served = serveOnce(server)
-  let signal = await tcpConnect(Loopback, server.getPort())
-  let client = await signal.connectWebRtc(Loopback, server.getPort(), "/signal",
-    extraHeaders = @[("X-Example", "yes")], bindIp = Loopback, label = "binary",
-    publicOnly = false, candidateFilter = allowLoopback, timeoutMs = 10_000)
-  defer: client.close()
-  await served
-  doAssert signal.closed and accepted != nil
-  await accepted.waitOpen()
-  doAssert accepted.label == "binary" and accepted.remoteIp == Loopback
-  doAssert client.remoteIp == Loopback and client.remotePort > 0
-  let payload = repeat("\x00\x01\xff\xfe", 8192)
-  await client.write(payload)
-  let received = await newBufferedReader(accepted).readExact(payload.len)
-  doAssert received == payload
-  await accepted.write("ok")
-  let ack = await newBufferedReader(client).readExact(2)
-  doAssert ack == "ok"
+    if accepted != nil: accepted.close()
 
 finish withTimeout(exchange(), 15_000)
 echo "PASS: loopback HTTP offer and answer, then bidirectional WebRTC bytes"
@@ -143,30 +148,34 @@ echo "PASS: loopback HTTP offer and answer, then bidirectional WebRTC bytes"
 proc stalled(cancelRequest: bool): CpsVoidFuture {.cps.} =
   let server = newHttpServer(responder, host = Loopback, port = 0, deferAcceptSeconds = 0)
   server.bindAndListen()
-  defer: server.stop()
-  let signal = await tcpConnect(Loopback, server.getPort())
-  let remote = await server.listener.accept()
-  defer: remote.close()
-  let setup = signal.connectWebRtc(Loopback, server.getPort(), bindIp = Loopback,
-    publicOnly = false, timeoutMs = (if cancelRequest: 5000 else: 200))
-  let reader = newBufferedReader(remote)
-  let request = await serverHttp.parseRequest(remote, reader, server.config)
-  doAssert request.meth == "POST" and request.path == "/webrtc"
-  # parseRequest leaves the borrowed request in this one-request buffer.
-  reader.consumeBuffered(reader.available)
-  if cancelRequest: setup.cancel()
-  var failed = false
   try:
-    discard await setup
-  except TimeoutError:
-    failed = not cancelRequest
-  except CancellationError:
-    failed = cancelRequest
-  # On a worker the future can publish cancellation before the reactor runs
-  # its deferred cleanup. Require actual EOF on the server end of the socket.
-  doAssert failed
-  let eof = await reader.read(1).withTimeout(2000)
-  doAssert eof.len == 0 and signal.closed
+    let signal = await tcpConnect(Loopback, server.getPort())
+    let remote = await server.listener.accept()
+    try:
+      let setup = signal.connectWebRtc(Loopback, server.getPort(), bindIp = Loopback,
+        publicOnly = false, timeoutMs = (if cancelRequest: 5000 else: 200))
+      let reader = newBufferedReader(remote)
+      let request = await serverHttp.parseRequest(remote, reader, server.config)
+      doAssert request.meth == "POST" and request.path == "/webrtc"
+      # parseRequest leaves the borrowed request in this one-request buffer.
+      reader.consumeBuffered(reader.available)
+      let completed = newCpsVoidFuture()
+      setup.addCallback(proc() = completed.complete())
+      if cancelRequest: setup.cancel()
+      await completed
+      doAssert setup.hasError
+      if cancelRequest:
+        doAssert setup.isCancelled and setup.getError() of CancellationError
+      else:
+        doAssert setup.getError() of TimeoutError
+      # On a worker the future can publish cancellation before the reactor runs
+      # its deferred cleanup. Require actual EOF on the server end of the socket.
+      let eof = await reader.read(1).withTimeout(2000)
+      doAssert eof.len == 0 and signal.closed
+    finally:
+      remote.close()
+  finally:
+    server.stop()
 
 finish withTimeout(stalled(true), 6000)
 finish withTimeout(stalled(false), 6000)

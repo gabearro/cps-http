@@ -1,0 +1,2 @@
+nimTitle	header_name	cps/http/server/private/header_name.html	module cps/http/server/private/header_name		0
+nim	matchesLiteral	cps/http/server/private/header_name.html#matchesLiteral,auto,static[string]	proc matchesLiteral(value: auto; name: static[string]): bool		4

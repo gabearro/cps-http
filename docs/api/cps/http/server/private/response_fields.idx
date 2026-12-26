@@ -1,0 +1,10 @@
+nimTitle	response_fields	cps/http/server/private/response_fields.html	module cps/http/server/private/response_fields		0
+nim	reserveFields	cps/http/server/private/response_fields.html#reserveFields,int	proc reserveFields(size: int): ResponseFields		22
+nim	offerFields	cps/http/server/private/response_fields.html#offerFields,ResponseFields	proc offerFields(fields: var ResponseFields)		29
+nim	retireFields	cps/http/server/private/response_fields.html#retireFields,ResponseFields	proc retireFields(fields: var ResponseFields)		36
+nim	rtJson	cps/http/server/private/response_fields.html#rtJson	ReplyType.rtJson		49
+nim	rtHtml	cps/http/server/private/response_fields.html#rtHtml	ReplyType.rtHtml		49
+nim	rtText	cps/http/server/private/response_fields.html#rtText	ReplyType.rtText		49
+nim	ReplyType	cps/http/server/private/response_fields.html#ReplyType	enum ReplyType		49
+nim	typedReply	cps/http/server/private/response_fields.html#typedReply,int,sinkstring,staticReplyType,seq[]	proc typedReply(code: int; body: sink string; kind: static ReplyType;\n           fields: seq[(string, string)]): HttpResponseBuilder		55
+nim	routeRedirect	cps/http/server/private/response_fields.html#routeRedirect,sinkstring,int	proc routeRedirect(location: sink string; code: int = 302): HttpResponseBuilder		63

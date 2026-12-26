@@ -1,100 +1,130 @@
 nimTitle	router	cps/http/server/router.html	module cps/http/server/router		0
-nim	RouteParams	cps/http/server/router.html#RouteParams	object RouteParams		21
-nim	pskLiteral	cps/http/server/router.html#pskLiteral	PathSegmentKind.pskLiteral		29
-nim	pskParam	cps/http/server/router.html#pskParam	PathSegmentKind.pskParam		29
-nim	pskWildcard	cps/http/server/router.html#pskWildcard	PathSegmentKind.pskWildcard		29
-nim	PathSegmentKind	cps/http/server/router.html#PathSegmentKind	enum PathSegmentKind		29
-nim	PathSegment	cps/http/server/router.html#PathSegment	object PathSegment		34
-nim	RouteHandler	cps/http/server/router.html#RouteHandler	type RouteHandler		45
-nim	Middleware	cps/http/server/router.html#Middleware	type Middleware		48
-nim	RouteEntry	cps/http/server/router.html#RouteEntry	object RouteEntry		50
-nim	tsbIgnore	cps/http/server/router.html#tsbIgnore	TrailingSlashBehavior.tsbIgnore		59
-nim	tsbRedirect	cps/http/server/router.html#tsbRedirect	TrailingSlashBehavior.tsbRedirect		59
-nim	tsbStrip	cps/http/server/router.html#tsbStrip	TrailingSlashBehavior.tsbStrip		59
-nim	TrailingSlashBehavior	cps/http/server/router.html#TrailingSlashBehavior	enum TrailingSlashBehavior		59
-nim	Router	cps/http/server/router.html#Router	type Router		64
-nim	AcceptEntry	cps/http/server/router.html#AcceptEntry	object AcceptEntry		80
-nim	queryParamsView	cps/http/server/router.html#queryParamsView,ByteView	proc queryParamsView(path: ByteView): RouteParams		106
-nim	`[]`	cps/http/server/router.html#[],RouteParams,string	proc `[]`(params: RouteParams; key: string): ByteView		153
-nim	contains	cps/http/server/router.html#contains,RouteParams,string	proc contains(params: RouteParams; key: string): bool		164
-nim	getOrDefault	cps/http/server/router.html#getOrDefault,RouteParams,string	proc getOrDefault(params: RouteParams; key: string; default = ByteView()): ByteView		187
-nim	RequestExtractionError	cps/http/server/router.html#RequestExtractionError	object RequestExtractionError		192
-nim	raiseRequestExtractionError	cps/http/server/router.html#raiseRequestExtractionError,int,string	proc raiseRequestExtractionError(statusCode: int; msg: string)		195
-nim	parsePath	cps/http/server/router.html#parsePath,string	proc parsePath(pattern: string): seq[PathSegment]		205
-nim	segmentsToPattern	cps/http/server/router.html#segmentsToPattern,seq[PathSegment]	proc segmentsToPattern(segments: seq[PathSegment]): string		242
-nim	matchRouteWithParts	cps/http/server/router.html#matchRouteWithParts,seq[PathSegment],seq[string],RouteParams	proc matchRouteWithParts(segments: seq[PathSegment]; parts: seq[string];\n                    params: var RouteParams): bool		360
-nim	matchRoute	cps/http/server/router.html#matchRoute,seq[PathSegment],string	proc matchRoute(segments: seq[PathSegment]; path: string): (bool, RouteParams)		366
-nim	splitPathParts	cps/http/server/router.html#splitPathParts,string	proc splitPathParts(path: string): seq[string]		378
-nim	pathWithoutQuery	cps/http/server/router.html#pathWithoutQuery,string	proc pathWithoutQuery(path: string): string		401
-nim	parseQueryString	cps/http/server/router.html#parseQueryString,string	proc parseQueryString(path: string): Table[string, string]		408
-nim	parseFormBody	cps/http/server/router.html#parseFormBody,string	proc parseFormBody(body: string): Table[string, string]		429
-nim	parseFormBody	cps/http/server/router.html#parseFormBody,ByteView	proc parseFormBody(body: ByteView): Table[string, string]		446
-nim	parseJsonBody	cps/http/server/router.html#parseJsonBody,string	proc parseJsonBody(body: string): JsonNode		454
-nim	parseJsonBody	cps/http/server/router.html#parseJsonBody,ByteView	proc parseJsonBody(body: ByteView): JsonNode		458
-nim	pathParamValue	cps/http/server/router.html#pathParamValue,RouteParams,string	proc pathParamValue(pp: RouteParams; key: string): ByteView		486
-nim	pathParamInt	cps/http/server/router.html#pathParamInt,RouteParams,string	proc pathParamInt(pp: RouteParams; key: string): int		492
-nim	pathParamFloat	cps/http/server/router.html#pathParamFloat,RouteParams,string	proc pathParamFloat(pp: RouteParams; key: string): float		496
-nim	pathParamBool	cps/http/server/router.html#pathParamBool,RouteParams,string	proc pathParamBool(pp: RouteParams; key: string): bool		500
-nim	queryParamRequired	cps/http/server/router.html#queryParamRequired,RouteParams,string	proc queryParamRequired(qp: RouteParams; key: string): ByteView		504
-nim	queryParamInt	cps/http/server/router.html#queryParamInt,RouteParams,string	proc queryParamInt(qp: RouteParams; key: string): int		510
-nim	queryParamInt	cps/http/server/router.html#queryParamInt,RouteParams,string,int	proc queryParamInt(qp: RouteParams; key: string; defaultVal: int): int		514
-nim	queryParamInt	cps/http/server/router.html#queryParamInt,RouteParams,string,string	proc queryParamInt(qp: RouteParams; key: string; defaultVal: string): int		520
-nim	queryParamFloat	cps/http/server/router.html#queryParamFloat,RouteParams,string	proc queryParamFloat(qp: RouteParams; key: string): float		526
-nim	queryParamFloat	cps/http/server/router.html#queryParamFloat,RouteParams,string,float	proc queryParamFloat(qp: RouteParams; key: string; defaultVal: float): float		530
-nim	queryParamFloat	cps/http/server/router.html#queryParamFloat,RouteParams,string,string	proc queryParamFloat(qp: RouteParams; key: string; defaultVal: string): float		536
-nim	queryParamBool	cps/http/server/router.html#queryParamBool,RouteParams,string	proc queryParamBool(qp: RouteParams; key: string): bool		542
-nim	queryParamBool	cps/http/server/router.html#queryParamBool,RouteParams,string,bool	proc queryParamBool(qp: RouteParams; key: string; defaultVal: bool): bool		546
-nim	queryParamBool	cps/http/server/router.html#queryParamBool,RouteParams,string,string	proc queryParamBool(qp: RouteParams; key: string; defaultVal: string): bool		552
-nim	extractClientIp	cps/http/server/router.html#extractClientIp,HttpRequest	proc extractClientIp(req: HttpRequest): string		562
-nim	extractBearerToken	cps/http/server/router.html#extractBearerToken,HttpRequest	proc extractBearerToken(req: HttpRequest): string		586
-nim	parseBasicAuth	cps/http/server/router.html#parseBasicAuth,HttpRequest	proc parseBasicAuth(req: HttpRequest): (string, string)		594
-nim	escapeHtml	cps/http/server/router.html#escapeHtml,string	proc escapeHtml(s: string): string		611
-nim	escapeHtml	cps/http/server/router.html#escapeHtml,ByteView	proc escapeHtml(s: ByteView): string		623
-nim	checkEtag	cps/http/server/router.html#checkEtag,HttpRequest,string	proc checkEtag(req: HttpRequest; etag: string): bool		635
-nim	parseAcceptHeader	cps/http/server/router.html#parseAcceptHeader,string	proc parseAcceptHeader(header: string): seq[AcceptEntry]		649
-nim	negotiateContentType	cps/http/server/router.html#negotiateContentType,string,seq[string]	proc negotiateContentType(acceptHeader: string; available: seq[string]): string		681
-nim	negotiateContentType	cps/http/server/router.html#negotiateContentType,ByteView,seq[string]	proc negotiateContentType(acceptHeader: ByteView; available: seq[string]): string		706
-nim	chainMiddleware	cps/http/server/router.html#chainMiddleware,seq[Middleware],HttpHandler	proc chainMiddleware(middlewares: seq[Middleware]; finalHandler: HttpHandler): HttpHandler		715
-nim	jsonResponse	cps/http/server/router.html#jsonResponse,int,string,seq[]	proc jsonResponse(code: int; body: string;\n             extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder		737
-nim	htmlResponse	cps/http/server/router.html#htmlResponse,int,string,seq[]	proc htmlResponse(code: int; body: string;\n             extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder		745
-nim	textResponse	cps/http/server/router.html#textResponse,int,string,seq[]	proc textResponse(code: int; body: string;\n             extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder		753
-nim	redirectResponse	cps/http/server/router.html#redirectResponse,string,int	proc redirectResponse(location: string; code: int = 302): HttpResponseBuilder		761
-nim	activeTemplateRenderer	cps/http/server/router.html#activeTemplateRenderer	var activeTemplateRenderer		769
-nim	setTemplateRenderer	cps/http/server/router.html#setTemplateRenderer,TemplateRenderer	proc setTemplateRenderer(renderer: TemplateRenderer)		771
-nim	setTemplateRenderer	cps/http/server/router.html#setTemplateRenderer,Router,TemplateRenderer	proc setTemplateRenderer(router: var Router; renderer: TemplateRenderer)		775
-nim	renderTemplate	cps/http/server/router.html#renderTemplate,HttpRequest,string,seq[]	proc renderTemplate(req: HttpRequest; name: string;\n               extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder		779
-nim	renderTemplate	cps/http/server/router.html#renderTemplate,HttpRequest,string,JsonNode,seq[]	proc renderTemplate(req: HttpRequest; name: string; vars: JsonNode;\n               extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder		790
-nim	getCookie	cps/http/server/router.html#getCookie,HttpRequest,string	proc getCookie(req: HttpRequest; name: string): string		805
-nim	setCookieHeader	cps/http/server/router.html#setCookieHeader,string,string,int,string,bool,bool,string	proc setCookieHeader(name: string; value: string; maxAge: int = -1;\n                path: string = "/"; httpOnly: bool = false;\n                secure: bool = false; sameSite: string = ""): (string, string)		819
-nim	guessContentType	cps/http/server/router.html#guessContentType,string	proc guessContentType(path: string): string		850
-nim	serveStaticFile	cps/http/server/router.html#serveStaticFile,string,string,string,HttpRequest,int,string	proc serveStaticFile(fsDir: string; urlPrefix: string; reqPath: string;\n                req: HttpRequest = HttpRequest(); maxAge: int = 3600;\n                fallbackFile: string = ""): CpsFuture[HttpResponseBuilder]		884
-nim	fileResponse	cps/http/server/router.html#fileResponse,string,string	proc fileResponse(filePath: string; contentType: string = ""): CpsFuture[\n    HttpResponseBuilder]		970
-nim	downloadResponse	cps/http/server/router.html#downloadResponse,string,string	proc downloadResponse(filePath: string; filename: string = ""): CpsFuture[\n    HttpResponseBuilder]		985
-nim	listRoutes	cps/http/server/router.html#listRoutes,Router	proc listRoutes(router: Router): string		1008
-nim	setAppState	cps/http/server/router.html#setAppState,Router,RootRef	proc setAppState(router: var Router; state: RootRef)		1017
-nim	urlFor	cps/http/server/router.html#urlFor,Router,string,Table[string,string]	proc urlFor(router: Router; name: string;\n       params: Table[string, string] = initTable[string, string]()): string		1025
-nim	dispatch	cps/http/server/router.html#dispatch,Router,HttpRequest	proc dispatch(router: Router; req: HttpRequest): CpsFuture[HttpResponseBuilder]		1202
-nim	toHandler	cps/http/server/router.html#toHandler,Router	proc toHandler(router: Router): HttpHandler		1484
-nim	mountRouter	cps/http/server/router.html#mountRouter,Router,string,Router,seq[Middleware]	proc mountRouter(parent: var Router; prefix: string; child: Router;\n            middlewares: seq[Middleware] = @[])		1494
-nim	mountHandler	cps/http/server/router.html#mountHandler,Router,string,HttpHandler,seq[Middleware]	proc mountHandler(parent: var Router; prefix: string; handler: HttpHandler;\n             middlewares: seq[Middleware] = @[])		1518
-nim	logMiddleware	cps/http/server/router.html#logMiddleware,HttpRequest,HttpHandler	proc logMiddleware(req: HttpRequest; next: HttpHandler): CpsFuture[\n    HttpResponseBuilder]		1545
-nim	corsMiddleware	cps/http/server/router.html#corsMiddleware,string	proc corsMiddleware(allowOrigin: string = "*"): Middleware		1561
-nim	corsMiddleware	cps/http/server/router.html#corsMiddleware,seq[string],seq[string],seq[string],seq[string],bool,int	proc corsMiddleware(allowOrigins: seq[string]; allowMethods: seq[string] = @["GET",\n    "POST", "PUT", "DELETE", "PATCH"]; allowHeaders: seq[string] = @[];\n               exposeHeaders: seq[string] = @[]; allowCredentials: bool = false;\n               maxAge: int = 0): Middleware		1577
-nim	securityHeadersMiddleware	cps/http/server/router.html#securityHeadersMiddleware,int,bool,string,bool,string	proc securityHeadersMiddleware(hsts: int = 31536000; noSniff: bool = true;\n                          frameOptions: string = "DENY";\n                          xssProtection: bool = true; referrerPolicy: string = "strict-origin-when-cross-origin"): Middleware		1660
-nim	requestIdCounter	cps/http/server/router.html#requestIdCounter	var requestIdCounter		1696
-nim	requestIdMiddleware	cps/http/server/router.html#requestIdMiddleware,string	proc requestIdMiddleware(headerName: string = "X-Request-ID"): Middleware		1698
-nim	bodySizeLimitMiddleware	cps/http/server/router.html#bodySizeLimitMiddleware,int	proc bodySizeLimitMiddleware(maxBytes: int): Middleware		1723
-nim	timeoutMiddleware	cps/http/server/router.html#timeoutMiddleware,int	proc timeoutMiddleware(timeoutMs: int): Middleware		1778
-nim	accessLogMiddleware	cps/http/server/router.html#accessLogMiddleware,string	proc accessLogMiddleware(format: string = "combined"): Middleware		1786
-nim	methodOverrideMiddleware	cps/http/server/router.html#methodOverrideMiddleware	proc methodOverrideMiddleware(): Middleware		1812
-nim	compressionMiddleware	cps/http/server/router.html#compressionMiddleware,int,CompressionLevel	proc compressionMiddleware(minBodySize: int = 256;\n                      level: CompressionLevel = clDefault): Middleware		1831
-nimgrp	escapehtml	cps/http/server/router.html#escapeHtml-procs-all	proc		611
-nimgrp	corsmiddleware	cps/http/server/router.html#corsMiddleware-procs-all	proc		1561
-nimgrp	queryparamint	cps/http/server/router.html#queryParamInt-procs-all	proc		510
-nimgrp	queryparamfloat	cps/http/server/router.html#queryParamFloat-procs-all	proc		526
-nimgrp	rendertemplate	cps/http/server/router.html#renderTemplate-procs-all	proc		779
-nimgrp	settemplaterenderer	cps/http/server/router.html#setTemplateRenderer-procs-all	proc		771
-nimgrp	parsejsonbody	cps/http/server/router.html#parseJsonBody-procs-all	proc		454
-nimgrp	negotiatecontenttype	cps/http/server/router.html#negotiateContentType-procs-all	proc		681
-nimgrp	queryparambool	cps/http/server/router.html#queryParamBool-procs-all	proc		542
-nimgrp	parseformbody	cps/http/server/router.html#parseFormBody-procs-all	proc		429
+nim	RouteParams	cps/http/server/router.html#RouteParams	object RouteParams		25
+nim	pskLiteral	cps/http/server/router.html#pskLiteral	PathSegmentKind.pskLiteral		53
+nim	pskParam	cps/http/server/router.html#pskParam	PathSegmentKind.pskParam		53
+nim	pskWildcard	cps/http/server/router.html#pskWildcard	PathSegmentKind.pskWildcard		53
+nim	PathSegmentKind	cps/http/server/router.html#PathSegmentKind	enum PathSegmentKind		53
+nim	PathSegment	cps/http/server/router.html#PathSegment	object PathSegment		58
+nim	RouteHandler	cps/http/server/router.html#RouteHandler	type RouteHandler		69
+nim	RouteOutcome	cps/http/server/router.html#RouteOutcome	type RouteOutcome		74
+nim	AfterAction	cps/http/server/router.html#AfterAction	type AfterAction		75
+nim	InlineRoute	cps/http/server/router.html#InlineRoute	type InlineRoute		82
+nim	InlineAfter	cps/http/server/router.html#InlineAfter	type InlineAfter		84
+nim	Middleware	cps/http/server/router.html#Middleware	type Middleware		87
+nim	ErrorAction	cps/http/server/router.html#ErrorAction	type ErrorAction		89
+nim	ErrorHandler	cps/http/server/router.html#ErrorHandler	type ErrorHandler		91
+nim	InlineMiddleware	cps/http/server/router.html#InlineMiddleware	type InlineMiddleware		94
+nim	HookPlan	cps/http/server/router.html#HookPlan	object HookPlan		96
+nim	RouteEntry	cps/http/server/router.html#RouteEntry	object RouteEntry		115
+nim	tsbIgnore	cps/http/server/router.html#tsbIgnore	TrailingSlashBehavior.tsbIgnore		130
+nim	tsbRedirect	cps/http/server/router.html#tsbRedirect	TrailingSlashBehavior.tsbRedirect		130
+nim	tsbStrip	cps/http/server/router.html#tsbStrip	TrailingSlashBehavior.tsbStrip		130
+nim	TrailingSlashBehavior	cps/http/server/router.html#TrailingSlashBehavior	enum TrailingSlashBehavior		130
+nim	Router	cps/http/server/router.html#Router	type Router		159
+nim	AcceptEntry	cps/http/server/router.html#AcceptEntry	object AcceptEntry		181
+nim	queryParamsView	cps/http/server/router.html#queryParamsView,ByteView	proc queryParamsView(path: ByteView): RouteParams		328
+nim	`[]`	cps/http/server/router.html#[],RouteParams,string	proc `[]`(params: RouteParams; key: string): ByteView		352
+nim	contains	cps/http/server/router.html#contains,RouteParams,string	proc contains(params: RouteParams; key: string): bool		363
+nim	getOrDefault	cps/http/server/router.html#getOrDefault,RouteParams,string	proc getOrDefault(params: RouteParams; key: string; default = ByteView()): ByteView		386
+nim	RequestExtractionError	cps/http/server/router.html#RequestExtractionError	object RequestExtractionError		391
+nim	raiseRequestExtractionError	cps/http/server/router.html#raiseRequestExtractionError,int,string	proc raiseRequestExtractionError(statusCode: int; msg: string)		394
+nim	parsePath	cps/http/server/router.html#parsePath,string	proc parsePath(pattern: string): seq[PathSegment]		404
+nim	segmentsToPattern	cps/http/server/router.html#segmentsToPattern,seq[PathSegment]	proc segmentsToPattern(segments: seq[PathSegment]): string		441
+nim	matchRouteWithParts	cps/http/server/router.html#matchRouteWithParts,seq[PathSegment],seq[string],RouteParams	proc matchRouteWithParts(segments: seq[PathSegment]; parts: seq[string];\n                    params: var RouteParams): bool		598
+nim	matchRoute	cps/http/server/router.html#matchRoute,seq[PathSegment],string	proc matchRoute(segments: seq[PathSegment]; path: string): (bool, RouteParams)		604
+nim	splitPathParts	cps/http/server/router.html#splitPathParts,string	proc splitPathParts(path: string): seq[string]		616
+nim	pathWithoutQuery	cps/http/server/router.html#pathWithoutQuery,string	proc pathWithoutQuery(path: string): string		624
+nim	parseQueryString	cps/http/server/router.html#parseQueryString,string	proc parseQueryString(path: string): Table[string, string]		631
+nim	parseFormBody	cps/http/server/router.html#parseFormBody,string	proc parseFormBody(body: string): Table[string, string]		652
+nim	parseFormBody	cps/http/server/router.html#parseFormBody,ByteView	proc parseFormBody(body: ByteView): Table[string, string]		669
+nim	parseJsonBody	cps/http/server/router.html#parseJsonBody,string	proc parseJsonBody(body: string): JsonNode		677
+nim	parseJsonBody	cps/http/server/router.html#parseJsonBody,ByteView	proc parseJsonBody(body: ByteView): JsonNode		681
+nim	pathParamValue	cps/http/server/router.html#pathParamValue,RouteParams,string	proc pathParamValue(pp: RouteParams; key: string): ByteView		709
+nim	pathParamInt	cps/http/server/router.html#pathParamInt,RouteParams,string	proc pathParamInt(pp: RouteParams; key: string): int		715
+nim	pathParamFloat	cps/http/server/router.html#pathParamFloat,RouteParams,string	proc pathParamFloat(pp: RouteParams; key: string): float		719
+nim	pathParamBool	cps/http/server/router.html#pathParamBool,RouteParams,string	proc pathParamBool(pp: RouteParams; key: string): bool		723
+nim	queryParamRequired	cps/http/server/router.html#queryParamRequired,RouteParams,string	proc queryParamRequired(qp: RouteParams; key: string): ByteView		727
+nim	queryParamInt	cps/http/server/router.html#queryParamInt,RouteParams,string	proc queryParamInt(qp: RouteParams; key: string): int		733
+nim	queryParamInt	cps/http/server/router.html#queryParamInt,RouteParams,string,int	proc queryParamInt(qp: RouteParams; key: string; defaultVal: int): int		737
+nim	queryParamInt	cps/http/server/router.html#queryParamInt,RouteParams,string,string	proc queryParamInt(qp: RouteParams; key: string; defaultVal: string): int		743
+nim	queryParamFloat	cps/http/server/router.html#queryParamFloat,RouteParams,string	proc queryParamFloat(qp: RouteParams; key: string): float		749
+nim	queryParamFloat	cps/http/server/router.html#queryParamFloat,RouteParams,string,float	proc queryParamFloat(qp: RouteParams; key: string; defaultVal: float): float		753
+nim	queryParamFloat	cps/http/server/router.html#queryParamFloat,RouteParams,string,string	proc queryParamFloat(qp: RouteParams; key: string; defaultVal: string): float		759
+nim	queryParamBool	cps/http/server/router.html#queryParamBool,RouteParams,string	proc queryParamBool(qp: RouteParams; key: string): bool		765
+nim	queryParamBool	cps/http/server/router.html#queryParamBool,RouteParams,string,bool	proc queryParamBool(qp: RouteParams; key: string; defaultVal: bool): bool		769
+nim	queryParamBool	cps/http/server/router.html#queryParamBool,RouteParams,string,string	proc queryParamBool(qp: RouteParams; key: string; defaultVal: string): bool		775
+nim	extractClientIp	cps/http/server/router.html#extractClientIp,HttpRequest	proc extractClientIp(req: HttpRequest): string		785
+nim	extractBearerToken	cps/http/server/router.html#extractBearerToken,HttpRequest	proc extractBearerToken(req: HttpRequest): string		809
+nim	parseBasicAuth	cps/http/server/router.html#parseBasicAuth,HttpRequest	proc parseBasicAuth(req: HttpRequest): (string, string)		817
+nim	escapeHtml	cps/http/server/router.html#escapeHtml,string	proc escapeHtml(s: string): string		834
+nim	escapeHtml	cps/http/server/router.html#escapeHtml,ByteView	proc escapeHtml(s: ByteView): string		846
+nim	checkEtag	cps/http/server/router.html#checkEtag,HttpRequest,string	proc checkEtag(req: HttpRequest; etag: string): bool		858
+nim	parseAcceptHeader	cps/http/server/router.html#parseAcceptHeader,string	proc parseAcceptHeader(header: string): seq[AcceptEntry]		872
+nim	negotiateContentType	cps/http/server/router.html#negotiateContentType,string,seq[string]	proc negotiateContentType(acceptHeader: string; available: seq[string]): string		904
+nim	negotiateContentType	cps/http/server/router.html#negotiateContentType,ByteView,seq[string]	proc negotiateContentType(acceptHeader: ByteView; available: seq[string]): string		929
+nim	chainMiddleware	cps/http/server/router.html#chainMiddleware,seq[Middleware],HttpHandler	proc chainMiddleware(middlewares: seq[Middleware]; finalHandler: HttpHandler): HttpHandler		950
+nim	jsonResponse	cps/http/server/router.html#jsonResponse,int,string,seq[]	proc jsonResponse(code: int; body: string;\n             extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder		958
+nim	htmlResponse	cps/http/server/router.html#htmlResponse,int,string,seq[]	proc htmlResponse(code: int; body: string;\n             extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder		963
+nim	textResponse	cps/http/server/router.html#textResponse,int,string,seq[]	proc textResponse(code: int; body: string;\n             extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder		968
+nim	redirectResponse	cps/http/server/router.html#redirectResponse,string,int	proc redirectResponse(location: string; code: int = 302): HttpResponseBuilder		973
+nim	activeTemplateRenderer	cps/http/server/router.html#activeTemplateRenderer	var activeTemplateRenderer		981
+nim	setTemplateRenderer	cps/http/server/router.html#setTemplateRenderer,TemplateRenderer	proc setTemplateRenderer(renderer: TemplateRenderer)		983
+nim	setTemplateRenderer	cps/http/server/router.html#setTemplateRenderer,Router,TemplateRenderer	proc setTemplateRenderer(router: var Router; renderer: TemplateRenderer)		987
+nim	renderTemplate	cps/http/server/router.html#renderTemplate,HttpRequest,string,seq[]	proc renderTemplate(req: HttpRequest; name: string;\n               extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder		991
+nim	renderTemplate	cps/http/server/router.html#renderTemplate,HttpRequest,string,JsonNode,seq[]	proc renderTemplate(req: HttpRequest; name: string; vars: JsonNode;\n               extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder		1002
+nim	getCookie	cps/http/server/router.html#getCookie,HttpRequest,string	proc getCookie(req: HttpRequest; name: string): string		1017
+nim	setCookieHeader	cps/http/server/router.html#setCookieHeader,string,string,int,string,bool,bool,string	proc setCookieHeader(name: string; value: string; maxAge: int = -1;\n                path: string = "/"; httpOnly: bool = false;\n                secure: bool = false; sameSite: string = ""): (string, string)		1031
+nim	guessContentType	cps/http/server/router.html#guessContentType,string	proc guessContentType(path: string): string		1062
+nim	serveStaticFile	cps/http/server/router.html#serveStaticFile,string,string,string,HttpRequest,int,string	proc serveStaticFile(fsDir: string; urlPrefix: string; reqPath: string;\n                req: HttpRequest = HttpRequest(); maxAge: int = 3600;\n                fallbackFile: string = ""): CpsFuture[HttpResponseBuilder]		1096
+nim	fileResponse	cps/http/server/router.html#fileResponse,string,string	proc fileResponse(filePath: string; contentType: string = ""): CpsFuture[\n    HttpResponseBuilder]		1182
+nim	downloadResponse	cps/http/server/router.html#downloadResponse,string,string	proc downloadResponse(filePath: string; filename: string = ""): CpsFuture[\n    HttpResponseBuilder]		1197
+nim	listRoutes	cps/http/server/router.html#listRoutes,Router	proc listRoutes(router: Router): string		1220
+nim	setAppState	cps/http/server/router.html#setAppState,Router,RootRef	proc setAppState(router: var Router; state: RootRef)		1229
+nim	urlFor	cps/http/server/router.html#urlFor,Router,string,Table[string,string]	proc urlFor(router: Router; name: string;\n       params: Table[string, string] = initTable[string, string]()): string		1237
+nim	installRoute	cps/http/server/router.html#installRoute,RouteEntry,RouteHandler	proc installRoute(route: var RouteEntry; action: RouteHandler)		1331
+nim	futureResponse	cps/http/server/router.html#futureResponse,sinkRouteOutcome	proc futureResponse(response: sink RouteOutcome): CpsFuture[HttpResponseBuilder]		1338
+nim	ConnectionHandler	cps/http/server/router.html#ConnectionHandler	object ConnectionHandler		1356
+nim	connectionHandler	cps/http/server/router.html#connectionHandler,HttpHandler	proc connectionHandler(handler: HttpHandler): ConnectionHandler		1362
+nim	pollInlineHttpCall	cps/http/server/router.html#pollInlineHttpCall,HttpHandler,HttpRequest	proc pollInlineHttpCall(handler: HttpHandler; req: HttpRequest): CpsPoll[\n    HttpResponseBuilder]		1489
+nim	installRoute	cps/http/server/router.html#installRoute,RouteEntry,InlineRoute	proc installRoute(route: var RouteEntry; action: InlineRoute)		1586
+nim	installNotFound	cps/http/server/router.html#installNotFound,Router,InlineRoute	proc installNotFound(router: Router; action: InlineRoute)		1596
+nim	installErrorHandler	cps/http/server/router.html#installErrorHandler,Router,ErrorAction	proc installErrorHandler(router: Router; action: ErrorAction)		1604
+nim	addMiddlewareEntry	cps/http/server/router.html#addMiddlewareEntry,HookPlan,Middleware,InlineMiddleware	proc addMiddlewareEntry(hooks: var HookPlan; wrapper: Middleware;\n                   action: InlineMiddleware)		1613
+nim	addBefore	cps/http/server/router.html#addBefore,HookPlan,Middleware,InlineRoute	proc addBefore(hooks: var HookPlan; wrapper: Middleware; action: InlineRoute)		1618
+nim	addAfter	cps/http/server/router.html#addAfter,HookPlan,Middleware,InlineAfter	proc addAfter(hooks: var HookPlan; wrapper: Middleware; action: InlineAfter)		1622
+nim	addAfter	cps/http/server/router.html#addAfter,HookPlan,Middleware,AfterAction	proc addAfter(hooks: var HookPlan; wrapper: Middleware; action: AfterAction)		1626
+nim	installHooks	cps/http/server/router.html#installHooks,Router,sinkHookPlan	proc installHooks(router: Router; hooks: sink HookPlan)		1665
+nim	dispatch	cps/http/server/router.html#dispatch,Router,HttpRequest	proc dispatch(router: Router; req: HttpRequest): CpsFuture[HttpResponseBuilder]		2156
+nim	toHandler	cps/http/server/router.html#toHandler,Router	proc toHandler(router: Router): HttpHandler		2168
+nim	fixedHandler	cps/http/server/router.html#fixedHandler.m,Router,static[seq[]],untyped	macro fixedHandler(router: Router; specs: static[seq[(string, seq[PathSegment])]];\n             actions: untyped = nil): untyped		27
+nim	compiledHandler	cps/http/server/router.html#compiledHandler.m,HttpHandler	macro compiledHandler(handler: HttpHandler): untyped		2186
+nim	startHttpHandler	cps/http/server/router.html#startHttpHandler,HttpHandler,HttpRequest,HttpResponseBuilder,CpsFuture[HttpResponseBuilder]	proc startHttpHandler(handler: HttpHandler; req: HttpRequest;\n                 value: var HttpResponseBuilder;\n                 pending: var CpsFuture[HttpResponseBuilder])		2209
+nim	startHttpHandler	cps/http/server/router.html#startHttpHandler,ConnectionHandler,HttpRequest,HttpResponseBuilder,CpsFuture[HttpResponseBuilder]	proc startHttpHandler(handler: var ConnectionHandler; req: HttpRequest;\n                 value: var HttpResponseBuilder;\n                 pending: var CpsFuture[HttpResponseBuilder])		2227
+nim	pollHttpHandler	cps/http/server/router.html#pollHttpHandler,HttpHandler,HttpRequest,HttpResponseBuilder	proc pollHttpHandler(handler: HttpHandler; req: HttpRequest;\n                value: var HttpResponseBuilder): CpsFuture[HttpResponseBuilder]		2246
+nim	mountRouter	cps/http/server/router.html#mountRouter,Router,string,Router,seq[Middleware]	proc mountRouter(parent: var Router; prefix: string; child: Router;\n            middlewares: seq[Middleware] = @[])		2255
+nim	mountHandler	cps/http/server/router.html#mountHandler,Router,string,HttpHandler,seq[Middleware]	proc mountHandler(parent: var Router; prefix: string; handler: HttpHandler;\n             middlewares: seq[Middleware] = @[])		2279
+nim	observeStatus	cps/http/server/router.html#observeStatus,CpsFuture[HttpResponseBuilder],sinkT,StatusObserver[T]	proc observeStatus[T](source: CpsFuture[HttpResponseBuilder]; context: sink T;\n                 observer: StatusObserver[T]): CpsFuture[HttpResponseBuilder]		2389
+nim	logMiddleware	cps/http/server/router.html#logMiddleware,HttpRequest,HttpHandler	proc logMiddleware(req: HttpRequest; next: HttpHandler): CpsFuture[\n    HttpResponseBuilder]		2403
+nim	corsMiddleware	cps/http/server/router.html#corsMiddleware,string	proc corsMiddleware(allowOrigin: string = "*"): Middleware		2408
+nim	corsMiddleware	cps/http/server/router.html#corsMiddleware,seq[string],seq[string],seq[string],seq[string],bool,int	proc corsMiddleware(allowOrigins: seq[string]; allowMethods: seq[string] = @["GET",\n    "POST", "PUT", "DELETE", "PATCH"]; allowHeaders: seq[string] = @[];\n               exposeHeaders: seq[string] = @[]; allowCredentials: bool = false;\n               maxAge: int = 0): Middleware		2414
+nim	securityHeadersMiddleware	cps/http/server/router.html#securityHeadersMiddleware,int,bool,string,bool,string	proc securityHeadersMiddleware(hsts: int = 31536000; noSniff: bool = true;\n                          frameOptions: string = "DENY";\n                          xssProtection: bool = true; referrerPolicy: string = "strict-origin-when-cross-origin"): Middleware		2497
+nim	requestIdCounter	cps/http/server/router.html#requestIdCounter	var requestIdCounter		2533
+nim	requestIdMiddleware	cps/http/server/router.html#requestIdMiddleware,string	proc requestIdMiddleware(headerName: string = "X-Request-ID"): Middleware		2535
+nim	bodySizeLimitMiddleware	cps/http/server/router.html#bodySizeLimitMiddleware,int	proc bodySizeLimitMiddleware(maxBytes: int): Middleware		2549
+nim	timeoutMiddleware	cps/http/server/router.html#timeoutMiddleware,int	proc timeoutMiddleware(timeoutMs: int): Middleware		2604
+nim	accessLogMiddleware	cps/http/server/router.html#accessLogMiddleware,string	proc accessLogMiddleware(format: string = "combined"): Middleware		2624
+nim	methodOverrideMiddleware	cps/http/server/router.html#methodOverrideMiddleware	proc methodOverrideMiddleware(): Middleware		2634
+nim	compressionMiddleware	cps/http/server/router.html#compressionMiddleware,int,CompressionLevel	proc compressionMiddleware(minBodySize: int = 256;\n                      level: CompressionLevel = clDefault): Middleware		2685
+nimgrp	escapehtml	cps/http/server/router.html#escapeHtml-procs-all	proc		834
+nimgrp	corsmiddleware	cps/http/server/router.html#corsMiddleware-procs-all	proc		2408
+nimgrp	queryparamint	cps/http/server/router.html#queryParamInt-procs-all	proc		733
+nimgrp	queryparamfloat	cps/http/server/router.html#queryParamFloat-procs-all	proc		749
+nimgrp	rendertemplate	cps/http/server/router.html#renderTemplate-procs-all	proc		991
+nimgrp	settemplaterenderer	cps/http/server/router.html#setTemplateRenderer-procs-all	proc		983
+nimgrp	parsejsonbody	cps/http/server/router.html#parseJsonBody-procs-all	proc		677
+nimgrp	negotiatecontenttype	cps/http/server/router.html#negotiateContentType-procs-all	proc		904
+nimgrp	addafter	cps/http/server/router.html#addAfter-procs-all	proc		1622
+nimgrp	queryparambool	cps/http/server/router.html#queryParamBool-procs-all	proc		765
+nimgrp	starthttphandler	cps/http/server/router.html#startHttpHandler-procs-all	proc		2209
+nimgrp	installroute	cps/http/server/router.html#installRoute-procs-all	proc		1331
+nimgrp	parseformbody	cps/http/server/router.html#parseFormBody-procs-all	proc		652

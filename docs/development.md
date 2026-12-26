@@ -28,6 +28,32 @@ the selected handler. The protocol writer normalizes response framing before
 bytes are sent. Keep routing concerns out of wire parsers and keep protocol
 state out of middleware.
 
+## What the router prepares
+
+The DSL parses literal patterns at compile time. When the complete list
+of routes is known, it can emit the path and method tests in declaration
+order. There are limits on route count, depth and generated code size.
+For up to eight leading declarations with simple paths, the matcher
+first checks the verb and path directly. It can also check and capture
+one required final parameter. A query, escaped bytes or a path needing
+normalization goes through the full matcher. An optional parameter or
+wildcard ends this shortcut so earlier declarations keep priority.
+Larger tables and mutable routers use the ordinary matcher. Both paths
+check captures, method eligibility and continuation after `pass()`.
+The generated matcher can call a named action directly on a closed
+router. Routes with middleware still run their chain. Direct matches
+and full scans use the same rules for errors, suspension and `pass()`.
+The parser still validates every received field. The character rules
+and the ASCII case masks for short literal lookups are constants.
+
+The HTTP/1 driver can consume an inline response from a router or
+`compiledHandler`. A public handler call still returns a future.
+Middleware using `await next(req)` can receive a ready value directly.
+Storing the call result, adding callbacks or returning it to a caller
+preserves the future. If the handler suspends, the driver waits for
+that same operation. A saved `next` keeps its own route bindings and
+can be called again. Keep an owned copy of request bytes needed later.
+
 ## Request and response lifetimes
 
 The HTTP/1 driver advances the reader after parsing a request. It keeps
@@ -40,10 +66,45 @@ resume the delimiter scan at the last possible split, even if a fill moved
 the buffer. A completed write releases the response before the connection
 waits for the next request.
 
+On a keep-alive connection the parser can remember the layout of a small,
+validated request header after two messages of the same header size.
+The layout records fixed syntax, field names, framing and ranges of
+allowed bytes. It stores no target, host value, credentials or body.
+Every subsequent byte of the header is checked. A mismatch or a split
+message returns to the ordinary parser. Handler views always point at
+the current request. Transfer coding and Expect use the full parser.
+For one nonempty body with a single Content-Length, the layout can
+accept a new decimal value at the same offsets. The parser reads the
+digits again, checks the configured size limit and requires the whole
+body to be buffered. Repeated lengths keep their validated spelling.
+
+For a fresh parse the delimiter scan records up to sixteen line
+endings in temporary storage. Additional fields follow the same parser
+using an ordinary delimiter search. The connection keeps neither the
+temporary offsets nor a copy of the input. All field values are still
+validated, including values that the handler never reads.
+
 `newResponse` with a string and `setBody` keep owned bytes alive across
 future reads and middleware copies. Replacing or clearing one response
 leaves other copies intact. The `ByteView` overload borrows its input.
 Keep the backing storage alive and unchanged until the write finishes.
+The DSL can use a literal body directly. For a reusable large payload,
+construct an owned response once and return it by value. Copies share
+its immutable body storage. Replacing a copy's body keeps the original
+intact. This avoids copying the payload into a fresh response for every
+request.
+
+Each connection owns its input and response buffers. The driver waits
+for the final write before offering inline header storage for reuse.
+The DSL can fill that storage directly for an explicit list of response
+headers. It evaluates expressions in order, preserving duplicate fields.
+An expression that can suspend uses the normal sequence construction.
+Under ARC and ORC, a worker can also save one body buffer with up to
+8 KiB of spare capacity. A future or middleware may still own the body
+when the write finishes. The next producer checks for exclusive ownership
+before changing any bytes. If another owner remains, it drops the spare
+and allocates fresh storage. The router makes the same ownership check
+before clearing the captures of a middleware binding.
 
 The connection frame keeps the handler's result future alive while
 writing. The router and writer can inspect the completed headers in
@@ -54,8 +115,10 @@ handler, including when a handler suspends. If the final matching
 handler passes, dispatch continues to the not-found handler. A method
 with no matching handler for an otherwise valid path still returns 405.
 
-The HTTP/1 driver processes up to 32 consecutive buffered requests before
-giving the reactor a turn. Already buffered bytes never require a new
+The HTTP/1 driver yields after 32 consecutive buffered requests or
+about 150 µs of pipelined work. It checks elapsed time between messages
+when more input is buffered. A running handler still owns the worker
+until it yields or returns. Already buffered bytes never require a new
 socket readiness event. This keeps callbacks and timers moving even
 when a long sequence of reads, handlers and writes finish synchronously.
 
@@ -67,6 +130,10 @@ completion cannot change that reply.
 The string builder and the socket writer share HTTP/1 framing. The writer
 can send a header and a borrowed body in one operation. It uses the same
 body suppression rules for HEAD, informational responses, 204, 205 and 304.
+When a persistent response has no application headers, the connection
+can reuse its previous serialized header if the status, representation
+length and protocol version agree. It selects the current response body
+each time, even when two bodies have the same size.
 
 ## Invariants
 
@@ -96,16 +163,22 @@ helpers still need a useful contract; a macro name is not its documentation.
 nimble checkDocs
 nimble docs
 nimble test
+nimble testMms
+nimble testWebRtc
 nim c -r --mm:arc -d:release -d:nimAllocStats benchmarks/bench_http1_processing.nim
 ```
 
 The generated Nim API reference is committed under `docs/api`; open
 `docs/api/theindex.html` to search exported symbols and their `##` docstrings.
 
+Use `CPS_TEST_MM=atomicArc nimble testMms` to run a single CI configuration.
+The [WebRTC guide](webrtc.md) describes the client and server examples.
+
 Run protocol interop after changing HPACK, QPACK, TLS negotiation, or QUIC
 integration. Run the benchmark adapter only after correctness tests pass.
 
 The HTTP/1 processing benchmark uses an in-memory stream and cached handler
-results. It checks the response bytes and measures elapsed time and
-allocations for individual requests and pipelined batches. Measure real
-sockets separately to include client and scheduler delays.
+results. It checks every response and includes any yields needed to
+finish a pipelined batch. Divide the elapsed and process CPU nanoseconds
+by the request count to compare costs per request. Measure real sockets
+separately to include the kernel, client and scheduler delays.

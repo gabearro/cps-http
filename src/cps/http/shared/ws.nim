@@ -3,7 +3,8 @@
 ## Types, frame codec, handshake helpers, and message-level API shared by
 ## both client and server WebSocket implementations.
 
-import std/[strutils, sysrand, base64, atomics, unicode]
+import std/[strutils, sysrand, base64, atomics]
+from std/unicode import validateUtf8
 import checksums/sha1
 import cps/runtime
 import cps/transform

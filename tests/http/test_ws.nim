@@ -4,7 +4,7 @@
 ## 1. Internal Nim tests (raw TCP client + server)
 ## 2. Python websockets library interop (validates RFC 6455 compliance)
 
-import std/[strutils, nativesockets, tables, sysrand, base64, osproc, os]
+import std/[strutils, nativesockets, tables, sysrand, base64, osproc, os, monotimes, times]
 from std/streams import readAll, readLine
 from std/posix import Sockaddr_in, SockLen
 import cps/runtime
@@ -685,12 +685,18 @@ block testLargePayload:
 # ============================================================
 # Test 13: Python WebSocket client → Nim server
 # ============================================================
-block testPythonClientNimServer:
+proc closePython(p: Process) =
+  if p.running:
+    p.terminate()
+    if p.waitForExit(2000) == -1: p.kill()
+  p.close()
+
+proc testPythonClientNimServer() =
   let listener = tcpListen("127.0.0.1", 0)
+  defer: listener.close()
   let port = getListenerPort(listener)
   let config = HttpServerConfig()
 
-  # Write Python client script first (before starting server to avoid race)
   let pyScript = """
 import asyncio
 import websockets
@@ -709,9 +715,6 @@ async def main():
 
 asyncio.run(main())
 """
-  let pyFile = "/tmp/test_ws_client.py"
-  writeFile(pyFile, pyScript)
-
   # Server accepts one connection, closes listener, handles WebSocket
   proc serverTask(l: TcpListener, cfg: HttpServerConfig): CpsVoidFuture {.cps.} =
     let client = await l.accept()
@@ -720,28 +723,35 @@ asyncio.run(main())
 
   let sf = serverTask(listener, config)
 
-  let pyProcess = startProcess("python3", args = [pyFile],
+  let pyProcess = startProcess("python3", args = ["-c", pyScript],
                                options = {poStdErrToStdOut, poUsePath})
+  defer: closePython(pyProcess)
 
-  # Run event loop until the server finishes handling the connection
+  # A missing Python dependency exits before accept(). Never block the
+  # reactor waiting for a connection a dead subprocess cannot make.
   let loop = getEventLoop()
-  while not sf.finished:
-    loop.tick()
-    if not loop.hasWork:
-      break
+  let deadline = getMonoTime() + initDuration(seconds = 15)
+  while not sf.finished and pyProcess.running and getMonoTime() < deadline:
+    if not loop.poll(): sleep(1)
 
-  let pyExit = pyProcess.waitForExit()
+  let pyExit = pyProcess.waitForExit(2000)
+  doAssert pyExit != -1, "Python WebSocket client timed out"
   let pyOutput = readAll(pyProcess.outputStream)
-  pyProcess.close()
 
   assert pyExit == 0, "Python client failed (exit " & $pyExit & "): " & pyOutput
   assert "PYTHON_OK" in pyOutput, "Python client didn't complete: " & pyOutput
+  while not sf.finished and getMonoTime() < deadline:
+    if not loop.poll(): sleep(1)
+  doAssert sf.finished, "HTTP server did not finish the WebSocket request"
+  sf.read()
   echo "PASS: Python client → Nim server"
+
+testPythonClientNimServer()
 
 # ============================================================
 # Test 14: Nim client → Python server
 # ============================================================
-block testNimClientPythonServer:
+proc testNimClientPythonServer() =
   # Start Python WebSocket server
   let pyScript = """
 import asyncio
@@ -760,22 +770,16 @@ async def main():
 
 asyncio.run(main())
 """
-  let pyFile = "/tmp/test_ws_server.py"
-  writeFile(pyFile, pyScript)
-
-  let pyProcess = startProcess("python3", args = [pyFile],
+  let pyProcess = startProcess("python3", args = ["-c", pyScript],
                                options = {poUsePath})
+  defer: closePython(pyProcess)
 
-  # Read the port from Python's stdout
-  var pyPort = 0
-  for i in 0 ..< 50:
-    sleep(100)
-    let line = pyProcess.outputStream.readLine()
-    if line.startsWith("PORT:"):
-      pyPort = parseInt(line[5..^1])
-      break
-
-  assert pyPort > 0, "Failed to get Python server port"
+  var output = @[SocketHandle(pyProcess.outputHandle)]
+  doAssert selectRead(output, 10000) == 1, "Python WebSocket server startup timed out"
+  let line = pyProcess.outputStream.readLine()
+  doAssert line.startsWith("PORT:"), "Python WebSocket server did not publish its port"
+  let pyPort = parseInt(line[5..^1])
+  doAssert pyPort in 1..65535
 
   proc clientTask(p: int): CpsFuture[string] {.cps.} =
     let wsConn = await wsConnect("127.0.0.1", p, "/")
@@ -786,17 +790,17 @@ asyncio.run(main())
 
   let cf = clientTask(pyPort)
   let loop = getEventLoop()
-  while not cf.finished:
-    loop.tick()
-    if not loop.hasWork:
-      break
+  let deadline = getMonoTime() + initDuration(seconds = 15)
+  while not cf.finished and pyProcess.running and getMonoTime() < deadline:
+    if not loop.poll(): sleep(1)
+  doAssert cf.finished, "WebSocket echo did not complete"
 
   let result = cf.read()
   assert result == "py:hello from nim", "Nim→Python echo failed: '" & result & "'"
 
-  pyProcess.kill()
-  pyProcess.close()
   echo "PASS: Nim client → Python server"
+
+testNimClientPythonServer()
 
 # ============================================================
 # Test 15: Reject unmasked client data frames

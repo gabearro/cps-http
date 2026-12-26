@@ -80,7 +80,10 @@
 
 </ul>
 <ul class="simple nested-toc-section">recvResponse
-  <li><a class="reference" href="#recvResponse%2CHttp1Connection%2Cbool" title="recvResponse(conn: Http1Connection; skipBody: bool = false): CpsFuture[
+  <li><a class="reference" href="#recvResponse%2CHttp1Connection%2Cint%2Cbool" title="recvResponse(conn: Http1Connection; maxBodyBytes: int; skipBody: bool = false): CpsFuture[
+    HttpResponse]">recvResponse(conn: Http1Connection; maxBodyBytes: int; skipBody: bool = false): CpsFuture[
+    HttpResponse]</a></li>
+<li><a class="reference" href="#recvResponse%2CHttp1Connection%2Cbool" title="recvResponse(conn: Http1Connection; skipBody: bool = false): CpsFuture[
     HttpResponse]">recvResponse(conn: Http1Connection; skipBody: bool = false): CpsFuture[
     HttpResponse]</a></li>
 
@@ -162,12 +165,22 @@
 
 </div>
 <div id="recvResponse-procs-all">
-  <div id="recvResponse,Http1Connection,bool">
+  <div id="recvResponse,Http1Connection,int,bool">
+  <dt><pre><span class="Keyword">proc</span> <a href="#recvResponse%2CHttp1Connection%2Cint%2Cbool"><span class="Identifier">recvResponse</span></a><span class="Other">(</span><span class="Identifier">conn</span><span class="Other">:</span> <a href="http1.html#Http1Connection"><span class="Identifier">Http1Connection</span></a><span class="Other">;</span> <span class="Identifier">maxBodyBytes</span><span class="Other">:</span> <span class="Identifier">int</span><span class="Other">;</span>
+                  <span class="Identifier">skipBody</span><span class="Other">:</span> <span class="Identifier">bool</span> <span class="Other">=</span> <span class="Identifier">false</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span><a href="http1.html#HttpResponse"><span class="Identifier">HttpResponse</span></a><span class="Other">]</span> {.
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+
+
+  </dd>
+</div>
+<div id="recvResponse,Http1Connection,bool">
   <dt><pre><span class="Keyword">proc</span> <a href="#recvResponse%2CHttp1Connection%2Cbool"><span class="Identifier">recvResponse</span></a><span class="Other">(</span><span class="Identifier">conn</span><span class="Other">:</span> <a href="http1.html#Http1Connection"><span class="Identifier">Http1Connection</span></a><span class="Other">;</span> <span class="Identifier">skipBody</span><span class="Other">:</span> <span class="Identifier">bool</span> <span class="Other">=</span> <span class="Identifier">false</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span>
     <a href="http1.html#HttpResponse"><span class="Identifier">HttpResponse</span></a><span class="Other">]</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
-    
+    Receive an HTTP/1.1 response with the original unbounded body policy.
     
   </dd>
 </div>
@@ -209,7 +222,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-08-31 16:23:31 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-26 06:31:20 UTC</small>
       </div>
     </div>
   </div>

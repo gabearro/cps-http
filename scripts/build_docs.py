@@ -43,7 +43,9 @@ def main() -> None:
     output = ROOT / "docs" / "api"
     if output.exists(): shutil.rmtree(output)
     output.mkdir(parents=True)
-    modules = sorted((ROOT / "src").rglob("*.nim"))
+    # router.nim includes this macro with its private path types in scope.
+    fragments = {ROOT / "src/cps/http/server/private/route_match.nim"}
+    modules = sorted(set((ROOT / "src").rglob("*.nim")) - fragments)
     with tempfile.TemporaryDirectory(prefix="cps-nimdoc-") as temporary:
         temporary_root = Path(temporary)
         patched_library = temporary_root / "lib"

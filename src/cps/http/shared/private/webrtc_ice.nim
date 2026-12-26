@@ -468,10 +468,14 @@ proc openLocal(a: IceAgent, ip: string) =
     sock.bindAddr(ip, 0)
     let local = IceSocket(udp: sock, ip: ip, port: sock.localPort(),
                           preference: if family == AF_INET6: 65535'u32 else: 65534'u32)
-    sock.onRecvBurst(16384, 32, proc(data: string, sa: Sockaddr_storage, length: SockLen) =
+    let receivePacket: UdpRecvCallback = proc(data: string, sa: Sockaddr_storage, length: SockLen) =
       let (address, port) = extractEndpoint(cast[ptr SockAddr](unsafeAddr sa), length)
       if port > 0: a.receive(local, data, address, port)
-    )
+    when declared(onRecvBurst):
+      sock.onRecvBurst(16384, 32, receivePacket)
+    else:
+      # The published runtime 2.0.2 predates bounded receive bursts.
+      sock.onRecv(16384, receivePacket)
     a.sockets.add local
     a.candidate(local, ip, local.port, false)
   except CatchableError:
@@ -517,7 +521,7 @@ proc gather*(a: IceAgent): CpsFuture[seq[string]] =
   result = future
   future.pinFutureRuntime()
   a.gatherFuture = future
-  future.addFailureCallback(proc() =
+  future.addCallback(proc() =
     if future.isCancelled: a.close()
   )
   try:
@@ -556,7 +560,7 @@ proc connect*(a: IceAgent, remoteUfrag, remotePassword: string,
   result = future
   future.pinFutureRuntime()
   a.connectFuture = future
-  future.addFailureCallback(proc() =
+  future.addCallback(proc() =
     if future.isCancelled: a.close()
   )
   a.phase = checking

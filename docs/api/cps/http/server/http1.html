@@ -112,7 +112,7 @@
     <div class="section" id="6">
   <h1><a class="toc-backref" href="#6">Imports</a></h1>
   <dl class="item">
-    <a class="reference external" href="types.html">types</a>
+    <a class="reference external" href="types.html">types</a>, <a class="reference external" href="private/response_fields.html">private/response_fields</a>, <a class="reference external" href="private/header_name.html">private/header_name</a>, <a class="reference external" href="router.html">router</a>
   </dl>
 </div>
 <div class="section" id="7">
@@ -151,7 +151,7 @@
   <div id="handleHttp1Connection,AsyncStream,HttpServerConfig,HttpHandler,string">
   <dt><pre><span class="Keyword">proc</span> <a href="#handleHttp1Connection%2CAsyncStream%2CHttpServerConfig%2CHttpHandler%2Cstring"><span class="Identifier">handleHttp1Connection</span></a><span class="Other">(</span><span class="Identifier">stream</span><span class="Other">:</span> <span class="Identifier">AsyncStream</span><span class="Other">;</span> <span class="Identifier">config</span><span class="Other">:</span> <a href="types.html#HttpServerConfig"><span class="Identifier">HttpServerConfig</span></a><span class="Other">;</span>
                            <span class="Identifier">handler</span><span class="Other">:</span> <a href="types.html#HttpHandler"><span class="Identifier">HttpHandler</span></a><span class="Other">;</span> <span class="Identifier">remoteAddr</span><span class="Other">:</span> <span class="Identifier">string</span> <span class="Other">=</span> <span class="StringLit">&quot;&quot;</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsVoidFuture</span> {.
-    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">,</span> <span class="Identifier">TimeEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
     
@@ -164,7 +164,8 @@
   <div id="parseRequest,AsyncStream,BufferedReader,HttpServerConfig,string">
   <dt><pre><span class="Keyword">proc</span> <a href="#parseRequest%2CAsyncStream%2CBufferedReader%2CHttpServerConfig%2Cstring"><span class="Identifier">parseRequest</span></a><span class="Other">(</span><span class="Identifier">stream</span><span class="Other">:</span> <span class="Identifier">AsyncStream</span><span class="Other">;</span> <span class="Identifier">reader</span><span class="Other">:</span> <span class="Identifier">BufferedReader</span><span class="Other">;</span>
                   <span class="Identifier">config</span><span class="Other">:</span> <a href="types.html#HttpServerConfig"><span class="Identifier">HttpServerConfig</span></a><span class="Other">;</span> <span class="Identifier">remoteAddr</span><span class="Other">:</span> <span class="Identifier">string</span> <span class="Other">=</span> <span class="StringLit">&quot;&quot;</span><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">CpsFuture</span><span class="Other">[</span>
-    <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">]</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+    <a href="types.html#HttpRequest"><span class="Identifier">HttpRequest</span></a><span class="Other">]</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">,</span> <span class="Identifier">TimeEffect</span><span class="Other">]</span><span class="Other">,</span>
+                   <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
     
@@ -196,7 +197,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-08-31 16:23:38 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-24 04:37:54 UTC</small>
       </div>
     </div>
   </div>

@@ -6,9 +6,11 @@
 
 import std/[tables, strutils, parseutils, os, uri, json, algorithm, times, base64, atomics]
 import cps/runtime
+from cps/transform import nil
 import cps/eventloop
 import cps/io/files
 import ./types
+import ./private/response_fields
 import ../shared/compression
 
 type
@@ -17,6 +19,8 @@ type
   RouteParamsOverflow = ref object
     entries: seq[RouteParamEntry]
     owned: seq[string]
+    decoded: string
+    backing: RouteParamsOverflow
 
   RouteParams* = object
     ## Small, borrowed parameter collection. Up to two path captures live
@@ -25,6 +29,26 @@ type
     count: uint8
     query: ByteView
     extra: RouteParamsOverflow
+
+  RequestParts = object
+    # Ordinary short paths borrow the request. Escaped parts instead
+    # borrow one buffer, shared by every matching route in this scan.
+    local: array[8, ByteView]
+    extra: seq[ByteView]
+    len: int
+    decoded: RouteParamsOverflow
+
+  MethodName = enum
+    amGet, amHead, amPost, amPut, amDelete, amPatch, amOptions, amOther
+
+  AllowedMethods = object
+    seen: set[MethodName]
+    other: seq[string]
+    text: string
+
+  RouteSelector = proc(verb: ByteView, parts: RequestParts,
+                       captures: var RouteParams,
+                       allowed: ptr AllowedMethods): int {.nimcall.}
 
   PathSegmentKind* = enum
     pskLiteral   ## Fixed path segment, e.g. "users"
@@ -45,15 +69,62 @@ type
   RouteHandler* = proc(req: HttpRequest, pp: RouteParams,
                         qp: RouteParams): CpsFuture[HttpResponseBuilder] {.closure.}
 
+when declared(CpsPoll):
+  type
+    RouteOutcome* = CpsPoll[HttpResponseBuilder]
+    AfterAction* = proc(req: HttpRequest, resp: sink HttpResponseBuilder): RouteOutcome {.closure.}
+else:
+  type
+    RouteOutcome* = CpsFuture[HttpResponseBuilder]
+    AfterAction* = proc(req: HttpRequest, resp: HttpResponseBuilder): RouteOutcome {.closure.}
+
+type
+  InlineRoute* = proc(req: HttpRequest, pp, qp: RouteParams): RouteOutcome {.closure.}
+
+  InlineAfter* = proc(req: HttpRequest, resp: HttpResponseBuilder,
+                      headers: seq[(string, string)], unchanged: var bool): HttpResponseBuilder {.closure.}
+
   Middleware* = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.closure.}
+
+  ErrorAction* = proc(req: HttpRequest, err: ref CatchableError,
+                      pp, qp: RouteParams): RouteOutcome {.closure.}
+  ErrorHandler* = proc(req: HttpRequest, err: ref CatchableError):
+                    CpsFuture[HttpResponseBuilder] {.closure.}
+
+  InlineMiddleware* = proc(req: HttpRequest, next: HttpHandler): RouteOutcome {.closure.}
+
+  HookPlan* = object
+    entries: seq[tuple[wrapper: Middleware, action: InlineMiddleware]]
+    before: seq[tuple[wrapper: Middleware, action: InlineRoute]]
+    after: seq[tuple[wrapper: Middleware, immediate: InlineAfter, action: AfterAction]]
+
+  NextPlan = ref object
+    run: InlineRoute
+    layers: seq[tuple[wrapper: Middleware, action: InlineMiddleware]]
+
+  NextBinding = proc(selected: NextPlan, path, query: RouteParams, depth: int): HttpHandler {.closure.}
+
+  PreparedNext = ref object
+    handler: RouteHandler
+    suffix: seq[Middleware]
+    invoke: HttpHandler
+
+  BoundAction = enum
+    checkAction, directAction, hookAction
 
   RouteEntry* = object
     meth*: string                  ## "GET", "POST", etc. or "*" for any
     segments*: seq[PathSegment]
     handler*: RouteHandler
+    immediate: InlineRoute
+    adapter: RouteHandler
+    prepared: PreparedNext
+    sharedNextPlan: NextPlan
+    actions: seq[InlineMiddleware]
     middlewares*: seq[Middleware]
     compiledMiddlewares*: seq[Middleware]  ## Precomputed chain inputs including before/after.
     hasCompiledMiddlewares*: bool
+    bound: BoundAction
     name*: string                  ## Optional route name for URL generation
 
   TrailingSlashBehavior* = enum
@@ -61,17 +132,47 @@ type
     tsbRedirect  ## 301 redirect to canonical form
     tsbStrip     ## Silently strip trailing slash
 
+  BeforeResume = ref object
+    # Allocate only when a hook actually suspends before the handler.
+    # Retain exactly the invocation selected by the original match.
+    next: int
+    case preset: bool
+    of true: reply: HttpResponseBuilder
+    of false:
+      pp, qp: RouteParams
+      immediate: InlineRoute
+      handler: RouteHandler
+
+  RouteStep = object
+    next: int                   # A negative index marks a fallback.
+    implicitHead, passed, recovering: bool
+    before: BeforeResume
+    after: int                  # Count of remaining after hooks, in reverse order.
+    response: CpsFuture[HttpResponseBuilder]
+
+  RouteStatus = enum
+    rsDone, rsPass, rsWait
+
+  CanonicalSelector = proc(router: Router, req: HttpRequest, step: var RouteStep,
+                           value: var HttpResponseBuilder): RouteStatus {.closure.}
+
   Router* = ref object
     ## Compiled routers are shared, immutable dispatch plans. Keeping the plan
     ## behind one reference is important under atomic ARC: passing a value
     ## router through a handler otherwise deep-copies every route/segment
     ## sequence for every request.
+    selectRoute: RouteSelector
+    canonical: CanonicalSelector
+    emptyParams: RouteParams
     routes*: seq[RouteEntry]
     globalMiddlewares*: seq[Middleware]  ## Applied to fallback responses (404/auto OPTIONS/etc.).
     notFoundHandler*: HttpHandler
-    errorHandler*: proc(req: HttpRequest, err: ref CatchableError): CpsFuture[HttpResponseBuilder] {.closure.}
+    errorHandler*: ErrorHandler
+    missing: tuple[adapter: HttpHandler, action: InlineRoute]
+    recovery: tuple[adapter: ErrorHandler, action: ErrorAction]
     beforeMiddlewares*: seq[Middleware]
     afterMiddlewares*: seq[Middleware]
+    hooks: HookPlan
     trailingSlash*: TrailingSlashBehavior
     appState*: RootRef  ## Typed application state (cast at retrieval)
     templateRenderer*: TemplateRenderer  ## Router-scoped renderer used by DSL `render`.
@@ -81,14 +182,16 @@ type
     mediaType*: string
     quality*: float
 
-proc addParam(params: var RouteParams, name: string, value: ByteView) {.inline.} =
-  let entry = (view(name), value)
+proc addEntry(params: var RouteParams, entry: RouteParamEntry) {.inline.} =
   if int(params.count) < params.entries.len:
     params.entries[int(params.count)] = entry
+    inc params.count
   else:
     if params.extra.isNil: params.extra = RouteParamsOverflow()
     params.extra.entries.add entry
-  inc params.count
+
+proc addParam(params: var RouteParams, name: string, value: ByteView) {.inline.} =
+  params.addEntry((view(name), value))
 
 proc addOwnedParam(params: var RouteParams, name: string,
                    value: sink string) {.inline.} =
@@ -103,9 +206,92 @@ proc addOwnedPair(params: var RouteParams, name, value: sink string) {.inline.} 
   params.extra.owned.add value
   params.addParam(params.extra.owned[nameIdx], view(params.extra.owned[^1]))
 
-proc queryParamsView*(path: ByteView): RouteParams =
-  ## Borrow the query fields in a request target, decoding only escaped input.
-  let q = path.find('?')
+proc hexValue(c: char): int {.inline.} =
+  case c
+  of '0' .. '9': ord(c) - ord('0')
+  of 'a' .. 'f': ord(c) - ord('a') + 10
+  of 'A' .. 'F': ord(c) - ord('A') + 10
+  else: -1
+
+proc decodePart(source: ByteView, buffer: RouteParamsOverflow, pos: var int): ByteView =
+  # Split the path or query before decoding so escaped delimiters remain
+  # data. As in uri.decodeUrl, a malformed escape leaves the percent intact.
+  # The buffer has room for the original bytes and is never resized.
+  let start = pos
+  var i = 0
+  while i < source.len:
+    var ch = source[i]
+    if ch == '+':
+      ch = ' '
+    elif ch == '%' and i + 2 < source.len:
+      let high = hexValue(source[i + 1])
+      let low = hexValue(source[i + 2])
+      if high >= 0 and low >= 0:
+        ch = char(high * 16 + low)
+        inc i, 2
+    buffer.decoded[pos] = ch
+    inc pos
+    inc i
+  if pos > start: result = view(buffer.decoded)[start ..< pos]
+
+proc decodedBuffer(size: int): RouteParamsOverflow =
+  RouteParamsOverflow(decoded: newString(size))
+
+when declared(isUniqueRef):
+  type CaptureCleanup = enum ccUnused, ccRegistered, ccReleased
+  var
+    captureSlots {.threadvar.}: array[4, RouteParamsOverflow]
+    captureCleanup {.threadvar.}: CaptureCleanup
+
+  proc dropCaptures() {.gcsafe, raises: [].} =
+    captureCleanup = ccReleased
+    reset(captureSlots)
+
+proc captureBytes(count, spill: int): RouteParamsOverflow =
+  # The worker may reuse a buffer only when every closure
+  # and suspended step has released its reference.
+  # Reentrant calls and callbacks retained by user code get their own bytes.
+  when declared(isUniqueRef) and compiles(captureSlots[0].decoded.capacity) and
+      compiles(captureSlots[0].entries.capacity):
+    if count <= 2048 and spill <= 16:
+      when declared(onThreadDestruction):
+        case captureCleanup
+        of ccRegistered: discard
+        of ccReleased: return decodedBuffer(count)
+        of ccUnused:
+          captureCleanup = ccRegistered
+          onThreadDestruction(dropCaptures)
+      # A callback may deliver another request before it unwinds.
+      # Use independent storage if all the slots are busy.
+      for slot in captureSlots.mitems:
+        if slot == nil:
+          slot = decodedBuffer(count)
+        elif isUniqueRef(slot):
+          slot.entries.setLen(0)
+          if slot.decoded.capacity < count:
+            slot.decoded = newString(count)
+          else:
+            slot.decoded.setLen(count)
+        else:
+          continue
+        if slot.entries.capacity < spill:
+          slot.entries = newSeqOfCap[RouteParamEntry](spill)
+        return slot
+  decodedBuffer(count)
+
+proc reserveFields(bytes: RouteParamsOverflow, count: int) =
+  # The first spill establishes the total number of extra entries.
+  # Never leave a large allocation in thread-local storage.
+  when declared(isUniqueRef) and compiles(bytes.entries.capacity):
+    if count > 16:
+      for slot in captureSlots.mitems:
+        if slot == bytes:
+          slot = nil
+          break
+    if bytes.entries.capacity >= count: return
+  bytes.entries = newSeqOfCap[RouteParamEntry](count)
+
+proc queryParamsAt(path: ByteView, q: int): RouteParams =
   if q >= 0 and q + 1 < path.len:
     let query = path[q + 1 ..< path.len]
     if query.find('%') < 0 and query.find('+') < 0:
@@ -113,8 +299,10 @@ proc queryParamsView*(path: ByteView): RouteParams =
       result.query = query
       return
 
-    # URL decoding necessarily creates different bytes. Keep those rare owned
-    # values in the RouteParams lifetime instead of allocating for every lookup.
+    # All fields use one stable buffer, even if a hook suspends.
+    let bytes = captureBytes(query.len, 0)
+    result.extra = bytes
+    var written = 0
     var pos = 0
     while pos < query.len:
       let pairStart = pos
@@ -123,12 +311,23 @@ proc queryParamsView*(path: ByteView): RouteParams =
       if pairEnd > pairStart:
         var equals = pairStart
         while equals < pairEnd and query[equals] != '=': inc equals
-        let rawName = query[pairStart ..< equals].toString()
-        let rawValue =
-          if equals < pairEnd: query[equals + 1 ..< pairEnd].toString()
-          else: ""
-        result.addOwnedPair(decodeUrl(rawName), decodeUrl(rawValue))
+        let name = decodePart(query[pairStart ..< equals], bytes, written)
+        let value = if equals < pairEnd:
+                      decodePart(query[equals + 1 ..< pairEnd], bytes, written)
+                    else: ByteView()
+        if int(result.count) == result.entries.len and bytes.entries.len == 0:
+          # Reserve exactly the remaining nonempty pairs on the first
+          # spill. One or two fields need neither a scan nor an allocation.
+          var needed = 1
+          for i in pairEnd + 1 ..< query.len:
+            if query[i - 1] == '&' and query[i] != '&': inc needed
+          reserveFields(bytes, needed)
+        result.addEntry((name, value))
       inc pos
+
+proc queryParamsView*(path: ByteView): RouteParams =
+  ## Borrow the query fields in a request target, decoding only escaped input.
+  queryParamsAt(path, path.find('?'))
 
 proc rawQueryValue(query: ByteView, key: string): ByteView =
   var pos = 0
@@ -154,7 +353,7 @@ proc `[]`*(params: RouteParams, key: string): ByteView =
   ## Return a borrowed route or query parameter, or an empty view if absent.
   if params.query.len > 0:
     return rawQueryValue(params.query, key)
-  let inlineCount = min(int(params.count), params.entries.len)
+  let inlineCount = int(params.count)
   for i in 0 ..< inlineCount:
     if params.entries[i].name == key: return params.entries[i].value
   if not params.extra.isNil:
@@ -177,7 +376,7 @@ proc contains*(params: RouteParams, key: string): bool =
         if matched: return true
       inc pos
     return false
-  let inlineCount = min(int(params.count), params.entries.len)
+  let inlineCount = int(params.count)
   for i in 0 ..< inlineCount:
     if params.entries[i].name == key: return true
   if not params.extra.isNil:
@@ -257,7 +456,7 @@ proc segmentsToPattern*(segments: seq[PathSegment]): string =
     of pskWildcard:
       result.add "*"
 
-proc validateParamType(part: ByteView, paramType: string): bool =
+template validParameter(part: ByteView, paramType: string): bool =
   # Standalone matching, direct dispatch and middleware must agree with
   # parameter extraction, including integer bounds and normalized Booleans.
   case paramType
@@ -305,6 +504,13 @@ proc validateParamType(part: ByteView, paramType: string): bool =
   of "": true
   else: false
 
+proc validateParamType(part: ByteView, paramType: string): bool =
+  validParameter(part, paramType)
+
+proc validateFixedType(part: ByteView, paramType: static[string]): bool =
+  # Compile one check per parameter type used in generated matchers.
+  validParameter(part, paramType)
+
 proc validateParamType(part, paramType: string): bool {.inline.} =
   validateParamType(view(part), paramType)
 
@@ -316,7 +522,41 @@ proc decodeUrlIfNeeded(value: string): string {.inline.} =
       return decodeUrl(value)
   value
 
-proc matchParts[T: string | ByteView](segments: seq[PathSegment], parts: seq[T],
+proc `[]`(parts: RequestParts, i: int): ByteView {.inline.} =
+  if i < parts.local.len: parts.local[i]
+  else: parts.extra[i - parts.local.len]
+
+proc splitRequestPath(path: ByteView): RequestParts =
+  var pos = 0
+  var stop = path.len
+  while pos < stop and path[pos] == '/': inc pos
+  while stop > pos and path[stop - 1] == '/': dec stop
+  var written = 0
+  while pos < stop:
+    let first = pos
+    var escaped = false
+    while pos < stop and path[pos] != '/':
+      if path[pos] in {'%', '+'}: escaped = true
+      inc pos
+    var part = path[first ..< pos]
+    if escaped:
+      if result.decoded == nil: result.decoded = captureBytes(stop - first, 0)
+      part = decodePart(part, result.decoded, written)
+    if result.len < result.local.len: result.local[result.len] = part
+    else: result.extra.add part
+    inc result.len
+    inc pos
+
+proc retainCaptures(params: var RouteParams, parts: RequestParts) {.inline.} =
+  # Failed candidates need no owner. The successful captures must
+  # remain valid after the scan, including in retained middleware.
+  if parts.decoded != nil and params.count != 0:
+    # Never append route-specific entries to the shared buffer. A
+    # previous middleware can retain its captures and call next again.
+    if params.extra == nil: params.extra = parts.decoded
+    else: params.extra.backing = parts.decoded
+
+proc matchParts[T: seq[string] | RequestParts](segments: seq[PathSegment], parts: T,
                                       params: var RouteParams, retain: static bool): bool =
   if segments.len == 0: return parts.len == 0
   let last {.cursor.} = segments[segments.high]
@@ -330,15 +570,13 @@ proc matchParts[T: string | ByteView](segments: seq[PathSegment], parts: seq[T],
   for i in 0 ..< checked:
     let segment {.cursor.} = segments[i]
     let part {.cursor.} = parts[i]
-    var decoded: string
-    when T is string:
+    when T is seq[string]:
+      var decoded: string
       let escaped = part.find({'%', '+'}) >= 0
       if escaped: decoded = decodeUrl(part)
       let value {.cursor.} = if escaped: decoded else: part
     else:
-      let escaped = part.find('%') >= 0 or part.find('+') >= 0
-      if escaped: decoded = decodeUrl(part.toString())
-      let value = if escaped: view(decoded) else: part
+      let value = part
     case segment.kind
     of pskLiteral:
       if value != segment.value: return false
@@ -347,14 +585,14 @@ proc matchParts[T: string | ByteView](segments: seq[PathSegment], parts: seq[T],
       when retain:
         # The split path and route pattern can both be temporary.
         params.addOwnedPair(segment.paramName, value)
+      elif T is seq[string]:
+        if escaped: params.addOwnedParam(segment.paramName, move(decoded))
+        else: params.addParam(segment.paramName, view(part))
       else:
-        if escaped:
-          params.addOwnedParam(segment.paramName, move(decoded))
-        else:
-          when T is string: params.addParam(segment.paramName, view(part))
-          else: params.addParam(segment.paramName, part)
+        params.addParam(segment.paramName, part)
     of pskWildcard:
-      return true
+      break
+  when T is RequestParts: retainCaptures(params, parts)
   true
 
 proc matchRouteWithParts*(segments: seq[PathSegment], parts: seq[string],
@@ -382,21 +620,6 @@ proc splitPathParts*(path: string): seq[string] =
     result = cleaned.split('/')
   else:
     result = @[]
-
-proc splitRequestPath(path: ByteView): seq[ByteView] =
-  # Keep a single list of component boundaries for middleware, passes
-  # and method discovery. Each ordinary segment borrows the request bytes.
-  var pos = 0
-  var stop = path.len
-  while pos < stop and path[pos] == '/': inc pos
-  while stop > pos and path[stop - 1] == '/': dec stop
-  if pos == stop: return
-  result = newSeqOfCap[ByteView](4)
-  while pos < stop:
-    let first = pos
-    while pos < stop and path[pos] != '/': inc pos
-    result.add path[first ..< pos]
-    inc pos
 
 proc pathWithoutQuery*(path: string): string =
   ## Strip query string from path: "/foo?bar=1" -> "/foo"
@@ -712,23 +935,21 @@ proc negotiateContentType*(acceptHeader: ByteView,
 # Middleware chaining
 # ============================================================
 
-proc chainMiddleware*(middlewares: seq[Middleware], finalHandler: HttpHandler): HttpHandler =
-  ## Chain middlewares around a final handler, building from inside out.
-  ## Uses closure factory to avoid capture-by-reference gotcha in loops.
-  if middlewares.len == 0:
-    return finalHandler
+proc makeWrapped(mw: Middleware, inner: HttpHandler): HttpHandler =
+  result = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
+    mw(req, inner)
 
+proc wrapMiddleware(middlewares: seq[Middleware], first: int,
+                    finalHandler: HttpHandler): HttpHandler =
   var current = finalHandler
 
-  # Build from last middleware to first
-  proc makeWrapped(mw: Middleware, inner: HttpHandler): HttpHandler =
-    result = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
-      mw(req, inner)
-
-  for i in countdown(middlewares.len - 1, 0):
+  for i in countdown(middlewares.len - 1, first):
     current = makeWrapped(middlewares[i], current)
+  current
 
-  return current
+proc chainMiddleware*(middlewares: seq[Middleware], finalHandler: HttpHandler): HttpHandler =
+  ## Wrap a final handler in middleware, building from inside out.
+  wrapMiddleware(middlewares, 0, finalHandler)
 
 # ============================================================
 # Response helpers
@@ -737,30 +958,21 @@ proc chainMiddleware*(middlewares: seq[Middleware], finalHandler: HttpHandler): 
 proc jsonResponse*(code: int, body: string,
                     extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder =
   ## Build a JSON HTTP response.
-  var headers = @[("Content-Type", "application/json")]
-  for h in extraHeaders:
-    headers.add h
-  newResponse(code, body, headers)
+  typedReply(code, body, rtJson, extraHeaders)
 
 proc htmlResponse*(code: int, body: string,
                     extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder =
   ## Build an HTML HTTP response.
-  var headers = @[("Content-Type", "text/html; charset=utf-8")]
-  for h in extraHeaders:
-    headers.add h
-  newResponse(code, body, headers)
+  typedReply(code, body, rtHtml, extraHeaders)
 
 proc textResponse*(code: int, body: string,
                     extraHeaders: seq[(string, string)] = @[]): HttpResponseBuilder =
   ## Build a plain-text HTTP response.
-  var headers = @[("Content-Type", "text/plain; charset=utf-8")]
-  for h in extraHeaders:
-    headers.add h
-  newResponse(code, body, headers)
+  typedReply(code, body, rtText, extraHeaders)
 
 proc redirectResponse*(location: string, code: int = 302): HttpResponseBuilder =
   ## Build an HTTP redirect response.
-  newResponse(code, "", @[("Location", location)])
+  routeRedirect(location, code)
 
 # ============================================================
 # Template engine hook
@@ -1050,69 +1262,14 @@ proc urlFor*(router: Router, name: string,
 # Router dispatch
 # ============================================================
 
-proc matchFastRoute(segments: seq[PathSegment], path: ByteView, pathEnd: int,
-                    params: var RouteParams): bool {.inline.} =
-  ## Match literal and required-parameter routes against the raw path without
-  ## allocating a split-path sequence. Complex routes fall back to the full
-  ## matcher. `pathEnd` excludes the query string.
-  if segments.len == 0:
-    # Root route "/" matches path "/" exactly
-    return pathEnd == 1 and path.len > 0 and path[0] == '/'
-  if pathEnd <= 1 or path[0] != '/':
-    return false
-
-  var pos = 1
-  for i in 0 ..< segments.len:
-    let segment {.cursor.} = segments[i]
-    if segment.kind == pskWildcard or
-        (segment.kind == pskParam and segment.optional):
-      return false
-
-    let partStart = pos
-    var escaped = false
-    while pos < pathEnd and path[pos] != '/':
-      if path[pos] in {'%', '+'}: escaped = true
-      inc pos
-    if pos == partStart:
-      return false
-
-    case segment.kind
-    of pskLiteral:
-      let literal {.cursor.} = segment.value
-      if escaped:
-        if decodeUrl(path[partStart ..< pos].toString()) != literal: return false
-      elif path[partStart ..< pos] != literal:
-        return false
-    of pskParam:
-      let raw = path[partStart ..< pos]
-      if escaped:
-        let decoded = decodeUrl(raw.toString())
-        if not validateParamType(decoded, segment.paramType): return false
-        params.addOwnedParam(segment.paramName, decoded)
-      else:
-        if not validateParamType(raw, segment.paramType): return false
-        params.addParam(segment.paramName, raw)
-    of pskWildcard:
-      return false
-
-    if i < segments.len - 1:
-      if pos >= pathEnd or path[pos] != '/':
-        return false
-      inc pos
-
-  pos == pathEnd or (pos == pathEnd - 1 and path[pos] == '/')
-
-proc dispatchGeneral(router: Router, req: HttpRequest,
-                     firstRoute: int): CpsFuture[HttpResponseBuilder]
-
 proc defaultErrorResponse(err: ref CatchableError): HttpResponseBuilder =
   if err of RequestExtractionError:
     let failure = cast[ref RequestExtractionError](err)
     newResponse(failure.statusCode, failure.msg)
   elif err of JsonParsingError:
-    newResponse(400, "Invalid JSON body")
+    newResponse(400, view("Invalid JSON body"))
   else:
-    newResponse(500, "Internal Server Error")
+    newResponse(500, view("Internal Server Error"))
 
 template inspectResponse(fut: CpsFuture[HttpResponseBuilder], name: untyped) =
   # The owning future outlives the inspection. An older runtime still
@@ -1122,18 +1279,20 @@ template inspectResponse(fut: CpsFuture[HttpResponseBuilder], name: untyped) =
   else:
     let name = fut.read()
 
-proc passesRoute(fut: CpsFuture[HttpResponseBuilder]): bool {.inline.} =
-  inspectResponse(fut, resp)
+proc passesRoute(resp: HttpResponseBuilder): bool {.inline.} =
   resp.control == rcPassRoute or resp.statusCode == -1
 
-proc cancelWith(output, pending: CpsFuture[HttpResponseBuilder]) =
-  # Cancellation on a wrapper must still reach a pending handler.
-  # These wrappers can migrate. Register the check directly on the
-  # callback's current runtime, leaving the future unpinned.
-  proc stopPending() =
-    if output.isCancelled and not pending.finished:
-      pending.cancel()
-  output.addCallback(stopPending)
+proc passesRoute(fut: CpsFuture[HttpResponseBuilder]): bool {.inline.} =
+  inspectResponse(fut, resp)
+  resp.passesRoute()
+
+proc onRouteFailure(fut: CpsFuture[HttpResponseBuilder], cb: sink proc() {.closure.}) =
+  # A valid response has no cancellation work to schedule.
+  when declared(addFailureCallback):
+    if fut.isLocalFast:
+      fut.addFailureCallback(move(cb))
+      return
+  fut.addCallback(move(cb))
 
 proc forwardResponse(dest, src: CpsFuture[HttpResponseBuilder]) =
   when declared(completeFrom):
@@ -1146,111 +1305,831 @@ proc forwardResponse(dest, src: CpsFuture[HttpResponseBuilder]) =
     else:
       dest.complete(src.read())
 
-type
-  RouteStep = tuple[response: CpsFuture[HttpResponseBuilder], next: int]
-  RouteScan = proc(start: int): RouteStep {.closure.}
+template independentReply(req, request, invoke: untyped): untyped =
+  # A public handler or a middleware's next callback may publish its future
+  # outside this dispatch. Never give it the connection's borrowing window.
+  if req.hasReplyInput:
+    var request = req
+    request.retainReplyInput(ByteView())
+    invoke
+  else:
+    let request {.cursor.} = req
+    invoke
 
-proc awaitRoute(first: RouteStep, scan: RouteScan): CpsFuture[HttpResponseBuilder] =
-  # A delayed response may still pass, even on the last route. Track only
-  # the active operation. Earlier passes no longer own a chain of futures.
+proc runMiddleware(middlewares: seq[Middleware], finalHandler: HttpHandler,
+                   r: HttpRequest): CpsFuture[HttpResponseBuilder] =
+  independentReply(r, request):
+    case middlewares.len
+    of 0: finalHandler(request)
+    of 1: middlewares[0](request, finalHandler)
+    else: middlewares[0](request, wrapMiddleware(middlewares, 1, finalHandler))
+
+proc ownedResponse(response: sink HttpResponseBuilder): CpsFuture[HttpResponseBuilder] {.inline.} =
+  when declared(completedFutureOwned): completedFutureOwned(response)
+  else: completedFuture(response)
+
+proc installRoute*(route: var RouteEntry, action: RouteHandler) =
+  ## Install a future-returning route.
+  route.handler = action
+  when declared(CpsPoll): route.immediate = nil
+  else: route.immediate = action
+  route.adapter = action
+
+proc futureResponse*(response: sink RouteOutcome): CpsFuture[HttpResponseBuilder] {.inline.} =
+  ## Return the existing future or wrap a completed route value for an async caller.
+  when declared(CpsPoll): response.asFuture()
+  else: response
+
+proc takeResponse(response: sink RouteOutcome, value: var HttpResponseBuilder):
+    CpsFuture[HttpResponseBuilder] {.inline.} =
+  when declared(CpsPoll):
+    result = move(response.future)
+    if result == nil: value = move(response.value)
+  else:
+    result = response
+
+proc bindParams(handler: RouteHandler, pp, qp: RouteParams): HttpHandler =
+  # Keep the closure allocation out of calls using the prebuilt chain.
+  result = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    handler(req, pp, qp)
+
+type ConnectionHandler* = object
+  ## Bind a single HTTP/1 connection to its immutable public handler.
+  ## Only toHandler can supply a router, and only on a real request.
+  entry: HttpHandler
+  router: Router
+
+proc connectionHandler*(handler: HttpHandler): ConnectionHandler =
+  ## Keep a handler and its resolved routing state for one HTTP connection.
+  ConnectionHandler(entry: handler)
+
+var inlineResponse {.threadvar.}: ptr HttpResponseBuilder
+var inlineRouter {.threadvar.}: ptr Router
+
+when declared(CpsPoll):
+  proc capturedEndpoint(run: InlineRoute, pp, qp: RouteParams): HttpHandler =
+    # next may escape. Close over owned arguments, never the caller's slot.
+    result = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+      let output = inlineResponse
+      inlineResponse = nil
+      independentReply(req, request):
+        if output != nil: return takeResponse(run(request, pp, qp), output[])
+        return futureResponse(run(request, pp, qp))
+
+  proc capturedLayer(run: InlineMiddleware, wrapper: Middleware,
+                     next: HttpHandler): HttpHandler =
+    # next owns the remainder of the chain and can be called more than once.
+    result = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+      let output = inlineResponse
+      inlineResponse = nil
+      if output == nil: return wrapper(req, next)
+      independentReply(req, request):
+        return takeResponse(run(request, next), output[])
+
+  let layerProc = rawProc(capturedLayer(nil, nil, nil))
+  type DirectHandler = proc(req: HttpRequest): RouteOutcome {.closure.}
+
+  proc bindAction(publicCall: HttpHandler, action: DirectHandler): HttpHandler =
+    result = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+      let output = inlineResponse
+      if output == nil: return publicCall(req)
+      inlineResponse = nil
+      independentReply(req, request):
+        return takeResponse(action(request), output[])
+
+  let actionProc = rawProc(bindAction(nil, nil))
+  let endpointProc = rawProc(capturedEndpoint(nil, RouteParams(), RouteParams()))
+
+  # Sibling procs share one immutable set of owned parameters. A retained
+  # next identifies its layer by code address, never by a mutable cursor.
+  # Longer or runtime-selected chains use the general binder below.
+  const MaxSharedLayers = 4
+  proc newNextBinding(): NextBinding =
+    var plan: NextPlan
+    var pp, qp: RouteParams
+    proc endpoint(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
+      let output = inlineResponse
+      inlineResponse = nil
+      independentReply(req, request):
+        if output != nil: return takeResponse(plan.run(request, pp, qp), output[])
+        return futureResponse(plan.run(request, pp, qp))
+
+    template member(name, previous: untyped, offset: static[int]) =
+      proc name(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
+        let output = inlineResponse
+        inlineResponse = nil
+        let item {.cursor.} = plan.layers[offset]
+        if output == nil: return item.wrapper(req, previous)
+        independentReply(req, request):
+          return takeResponse(item.action(request, previous), output[])
+
+    member(first, endpoint, 0)
+    member(second, first, 1)
+    member(third, second, 2)
+    member(fourth, third, 3)
+    result = proc(selected: NextPlan, path, query: RouteParams, depth: int): HttpHandler =
+      plan = selected
+      pp = path
+      qp = query
+      case depth
+      of -1: discard
+      of 1: result = first
+      of 2: result = second
+      of 3: result = third
+      of 4: result = fourth
+      else: result = endpoint
+
+  let sharedLayout = block:
+    var entries: array[MaxSharedLayers + 1, pointer]
+    var common = true
+    let make = newNextBinding()
+    for i in 0 .. MaxSharedLayers:
+      let bound = make(nil, RouteParams(), RouteParams(), i)
+      entries[i] = rawProc(bound)
+      if rawEnv(bound) != rawEnv(make): common = false
+    (entries: entries, common: common)
+
+  when declared(isUniqueRef):
+    var
+      idleNext {.threadvar.}: NextBinding
+      nextCleanup {.threadvar.}: CaptureCleanup
+
+    proc dropNext() {.gcsafe, raises: [].} =
+      nextCleanup = ccReleased
+      idleNext = nil
+
+  proc acquireNext(): NextBinding {.inline.} =
+    when declared(isUniqueRef):
+      if idleNext != nil: return move(idleNext)
+    newNextBinding()
+
+  proc retireNext(binding: var NextBinding) =
+    # All siblings share the binder's environment. Do not clear any
+    # captures if an asynchronous or saved next still refers to it.
+    when declared(isUniqueRef):
+      if not sharedLayout.common or idleNext != nil or nextCleanup == ccReleased: return
+      let owner {.cursor.} = cast[RootRef](rawEnv(binding))
+      if owner == nil or not isUniqueRef(owner): return
+      discard binding(nil, RouteParams(), RouteParams(), -1)
+      when declared(onThreadDestruction):
+        if nextCleanup == ccUnused:
+          nextCleanup = ccRegistered
+          onThreadDestruction(dropNext)
+      idleNext = move(binding)
+
+  proc planNext(route: RouteEntry): NextPlan =
+    if route.immediate == nil or route.adapter != route.handler or
+        route.actions.high notin 0 .. MaxSharedLayers: return
+    for i in 1 .. route.actions.high:
+      if route.actions[i] == nil: return
+    result = NextPlan(run: route.immediate)
+    for i in countdown(route.actions.high, 1):
+      result.layers.add (route.compiledMiddlewares[i], route.actions[i])
+
+  proc pollInlineHttpCall*(handler: HttpHandler, req: HttpRequest): CpsPoll[HttpResponseBuilder] =
+    ## Only a known endpoint or bound layer can consume a direct await.
+    ## Saved calls and arbitrary application closures retain their futures.
+    if rawProc(handler) notin [endpointProc, layerProc, actionProc] and
+        rawProc(handler) notin sharedLayout.entries:
+      result.future = handler(req)
+      return
+    inlineResponse = addr result.value
+    try:
+      result.future = handler(req)
+    finally:
+      inlineResponse = nil
+    if result.future == nil and result.value.control == rcNone:
+      offerFields(result.value.headers)
+
+proc bindEndpoint(route: RouteEntry, pp, qp: RouteParams,
+                  binding: NextBinding = nil): HttpHandler =
+  when declared(CpsPoll):
+    if binding != nil:
+      return binding(route.sharedNextPlan, pp, qp, route.sharedNextPlan.layers.len)
+    if route.handler == route.adapter and route.immediate != nil:
+      return capturedEndpoint(route.immediate, pp, qp)
+  bindParams(route.handler, pp, qp)
+
+# Middleware can retain next or keep its returned future while the
+# connection reads more requests. Bind those parameters independently.
+proc retainArgument(data: ByteView, storage: RouteParamsOverflow,
+                    offset: var int): ByteView {.inline.} =
+  if data.len == 0: return
+  let first = offset
+  copyMem(addr storage.decoded[first], data.data, data.len)
+  offset += data.len
+  result = view(storage.decoded)[first ..< offset]
+
+proc retainPair(pair: RouteParamEntry, storage: RouteParamsOverflow,
+                offset: var int): RouteParamEntry {.inline.} =
+  result.name = retainArgument(pair.name, storage, offset)
+  result.value = retainArgument(pair.value, storage, offset)
+
+proc retainEndpoint(route: RouteEntry, pp, qp: RouteParams,
+                    binding: NextBinding = nil): HttpHandler =
+  if pp.count == 0 and qp.query.len == 0:
+    return bindEndpoint(route, pp, qp, binding)
+  var path, query: RouteParams
+  # Decoded query pairs already own all their bytes. Raw query text and
+  # path captures (including names from editable routes) can be borrowed.
+  var size = qp.query.len
+  for i in 0 ..< int(pp.count):
+    size += pp.entries[i].name.len + pp.entries[i].value.len
+  if pp.extra != nil:
+    for pair in pp.extra.entries: size += pair.name.len + pair.value.len
+  let bytes = captureBytes(size, if pp.extra == nil: 0 else: pp.extra.entries.len)
+  var offset = 0
+  if pp.count != 0:
+    path.extra = bytes
+    path.count = pp.count
+    for i in 0 ..< int(pp.count):
+      path.entries[i] = retainPair(pp.entries[i], bytes, offset)
+    if pp.extra != nil:
+      for pair in pp.extra.entries:
+        bytes.entries.add retainPair(pair, bytes, offset)
+  if qp.query.len != 0:
+    query.extra = bytes
+    query.query = retainArgument(qp.query, bytes, offset)
+  else:
+    query = qp
+
+  bindEndpoint(route, path, query, binding)
+
+proc empty(p: RouteParams): bool {.inline.} =
+  p.count == 0 and p.query.len == 0 and p.extra == nil
+
+proc reusable(route: RouteEntry): bool {.inline.} =
+  # routerObj exposes the handler and the compiled middleware sequence.
+  # Replacements take effect on the very next call.
+  let saved {.cursor.} = route.prepared
+  if saved == nil or not route.hasCompiledMiddlewares or
+      route.handler != saved.handler or
+      route.compiledMiddlewares.len != saved.suffix.len + 1: return false
+  for i, mw in saved.suffix:
+    if route.compiledMiddlewares[i + 1] != mw: return false
+  true
+
+proc runRoute(router: Router, route: RouteEntry, r: HttpRequest,
+              pp, capturedQp: RouteParams): CpsFuture[HttpResponseBuilder] =
+  if route.reusable() and pp.empty and capturedQp.empty:
+    independentReply(r, request):
+      return route.compiledMiddlewares[0](request, route.prepared.invoke)
+  let inner = retainEndpoint(route, pp, capturedQp)
+  if route.hasCompiledMiddlewares:
+    return runMiddleware(route.compiledMiddlewares, inner, r)
+  if router.beforeMiddlewares.len == 0 and router.afterMiddlewares.len == 0:
+    return runMiddleware(route.middlewares, inner, r)
+  let allMw = router.beforeMiddlewares & route.middlewares & router.afterMiddlewares
+  runMiddleware(allMw, inner, r)
+
+when declared(CpsPoll):
+  proc installRoute*(route: var RouteEntry, action: InlineRoute) =
+    ## Pair a generated action with the public handler that returns a future.
+    ## Replacing that handler disables the direct call for this entry.
+    let run = action
+    route.handler = proc(req: HttpRequest, pp, qp: RouteParams): CpsFuture[HttpResponseBuilder] =
+      independentReply(req, request):
+        futureResponse(run(request, pp, qp))
+    route.adapter = route.handler
+    route.immediate = action
+
+proc installNotFound*(router: Router, action: InlineRoute) =
+  ## Keep both forms of the generated not-found handler for fallback dispatch.
+  let run = action
+  router.notFoundHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    independentReply(req, request):
+      futureResponse(run(request, RouteParams(), RouteParams()))
+  router.missing = (router.notFoundHandler, action)
+
+proc installErrorHandler*(router: Router, action: ErrorAction) =
+  ## Bind a recovery action and its public future-returning handler.
+  let run = action
+  router.errorHandler = proc(req: HttpRequest, err: ref CatchableError):
+      CpsFuture[HttpResponseBuilder] =
+    independentReply(req, request):
+      futureResponse(run(request, err, RouteParams(), RouteParams()))
+  router.recovery = (router.errorHandler, action)
+
+proc addMiddlewareEntry*(hooks: var HookPlan, wrapper: Middleware,
+                         action: InlineMiddleware) =
+  ## Register a named middleware action for a closed DSL handler.
+  hooks.entries.add (wrapper, action)
+
+proc addBefore*(hooks: var HookPlan, wrapper: Middleware, action: InlineRoute) =
+  ## Record the public wrapper and its matching generated before hook.
+  hooks.before.add (wrapper, action)
+
+proc addAfter*(hooks: var HookPlan, wrapper: Middleware, action: InlineAfter) =
+  ## Record a synchronous after hook that may keep the response unchanged.
+  hooks.after.add (wrapper, action, AfterAction(nil))
+
+proc addAfter*(hooks: var HookPlan, wrapper: Middleware, action: AfterAction) =
+  ## Record an after hook that may suspend before returning the response.
+  hooks.after.add (wrapper, InlineAfter(nil), action)
+
+proc directHooksMatch(router: Router, route: RouteEntry): bool {.inline.} =
+  if not route.hasCompiledMiddlewares: return false
+  let chain {.cursor.} = route.compiledMiddlewares
+  if chain.len != router.hooks.before.len + router.hooks.after.len: return false
+  var i = 0
+  for item in router.hooks.before:
+    if item.wrapper != chain[i]: return false
+    inc i
+  for item in router.hooks.after:
+    if item.wrapper != chain[i]: return false
+    inc i
+  true
+
+proc fallbackHooksMatch(router: Router): bool =
+  # Fallback chains are public too. A changed wrapper or a custom
+  # middleware must be invoked through its public next handler.
+  if router.globalMiddlewares.len != 0 or
+      router.beforeMiddlewares.len != router.hooks.before.len or
+      router.afterMiddlewares.len != router.hooks.after.len: return false
+  for i, hook in router.hooks.before:
+    if hook.wrapper != router.beforeMiddlewares[i]: return false
+  for i, hook in router.hooks.after:
+    if hook.wrapper != router.afterMiddlewares[i]: return false
+  true
+
+proc bindNext(route: RouteEntry, endpoint: HttpHandler): HttpHandler =
+  # Bind only the suffix. The outer middleware receives next directly.
+  result = endpoint
+  for i in countdown(route.compiledMiddlewares.high, 1):
+    when declared(CpsPoll):
+      if route.actions.len != 0 and route.actions[i] != nil:
+        result = capturedLayer(route.actions[i], route.compiledMiddlewares[i], result)
+        continue
+    result = makeWrapped(route.compiledMiddlewares[i], result)
+
+proc installHooks*(router: Router, hooks: sink HookPlan) =
+  ## Bind generated hooks and precompose parameter-free middleware chains.
+  router.hooks = move(hooks)
+  for route in router.routes.mitems:
+    let chain {.cursor.} = route.compiledMiddlewares
+    if not route.hasCompiledMiddlewares or chain.len == 0 or
+        router.directHooksMatch(route): continue
+    # Only the closed DSL installs direct actions. Resolve each wrapper
+    # once, leaving a nil entry for a factory or runtime-selected operation.
+    for i, wrapper in chain:
+      for entry in router.hooks.entries:
+        if entry.wrapper == wrapper:
+          if route.actions.len == 0: route.actions.setLen(chain.len)
+          route.actions[i] = entry.action
+          break
+    when declared(CpsPoll):
+      # A public middleware can still call the same owned endpoint. The
+      # middleware itself is invoked with its ordinary future contract.
+      if chain.len == 1 and route.actions.len == 0: route.actions.setLen(1)
+      route.sharedNextPlan = planNext(route)
+    var fixed = true
+    for part in route.segments:
+      if part.kind != pskLiteral: fixed = false
+    if fixed:
+      let endpoint = bindEndpoint(route, RouteParams(), RouteParams())
+      route.prepared = PreparedNext(handler: route.handler,
+        suffix: chain[1 ..< chain.len], invoke: bindNext(route, endpoint))
+  router.hooks.entries = @[]
+
+proc continuesRoute(fut: CpsFuture[HttpResponseBuilder]): bool {.inline.} =
+  inspectResponse(fut, value)
+  value.control == rcContinue or value.statusCode == 0
+
+proc callRoute(router: Router, req: HttpRequest, pp, qp: RouteParams,
+               immediate: InlineRoute, handler: RouteHandler, first: int,
+               step: var RouteStep, value: var HttpResponseBuilder,
+               owner: CpsFuture[HttpResponseBuilder] = nil) =
+  # A recognized chain has no user-supplied next handler that could escape.
+  # Step over completed hooks in place. Save the invocation only on a wait.
+  for i in first ..< router.hooks.before.len:
+    if owner != nil and owner.finished: return
+    var check: HttpResponseBuilder
+    let pending = takeResponse(router.hooks.before[i].action(req, RouteParams(), qp), check)
+    if pending == nil:
+      if check.control != rcContinue and check.statusCode != 0:
+        value = move(check)
+        return
+    elif not pending.finished:
+      if step.next < 0 and immediate == nil:
+        step.before = BeforeResume(next: i + 1, preset: true, reply: move(value))
+      else:
+        step.before = BeforeResume(next: i + 1, preset: false, pp: pp, qp: qp,
+                                   immediate: immediate, handler: handler)
+      step.response = pending
+      return
+    elif pending.hasError or not pending.continuesRoute:
+      step.response = pending
+      return
+  if owner != nil and owner.finished: return
+  step.after = router.hooks.after.len
+  if step.next < 0:
+    # A fallback has no captured parameters. Its before hooks still see
+    # the request query. A built-in reply is already in value.
+    if immediate != nil:
+      step.response = takeResponse(immediate(req, RouteParams(), RouteParams()), value)
+  elif immediate != nil:
+    step.response = takeResponse(immediate(req, pp, qp), value)
+  else:
+    independentReply(req, request):
+      step.response = handler(request, pp, qp)
+
+proc applyAfter(router: Router, req: HttpRequest, step: var RouteStep,
+                value: var HttpResponseBuilder) =
+  dec step.after
+  let item {.cursor.} = router.hooks.after[step.after]
+  template apply(input: untyped, owned: static bool) =
+    if item.immediate != nil:
+      var unchanged = false
+      let replacement = item.immediate(req, input, input.headers, unchanged)
+      if not unchanged:
+        value = replacement
+        step.response = nil
+    else:
+      # An inline reply belongs to this invocation. An observable
+      # result still belongs to the source future and must be copied.
+      when owned and declared(CpsPoll):
+        let next = item.action(req, move(input))
+        step.response = takeResponse(next, value)
+      else:
+        step.response = takeResponse(item.action(req, input), value)
+        if step.response != nil: value = default(HttpResponseBuilder)
+  if step.response != nil:
+    # Keep the borrowed source alive until the hook has returned.
+    let source = step.response
+    inspectResponse(source, original)
+    if not req.inReplyInput(original.body):
+      apply(original, false)
+      return
+    value = original
+    step.response = nil
+  # The hook may keep a copy of the complete response. A reply still
+  # pointing into the current request needs an owner before that call.
+  if req.inReplyInput(value.body):
+    value.copyBody(value.body)
+  apply(value, true)
+
+proc applyHead(value: var HttpResponseBuilder) =
+  # Apply the representation length once, after a GET handler accepts HEAD.
+  var dst = 0
+  for i in 0 ..< value.headers.len:
+    if eqCaseInsensitive(value.headers[i][0], "content-length"): continue
+    if dst != i: value.headers[dst] = move(value.headers[i])
+    inc dst
+  value.headers.setLen(dst)
+  value.headers.add ("Content-Length", $value.body.len)
+  value.clearBody()
+
+proc handleRouteError(router: Router, req: HttpRequest, step: var RouteStep,
+                      value: var HttpResponseBuilder, err: ref CatchableError) =
+  step.response = nil
+  step.before = nil
+  step.after = 0
+  if step.recovering:
+    value = newResponse(500, view("Internal Server Error"))
+  elif router.errorHandler == nil:
+    value = defaultErrorResponse(err)
+  else:
+    step.recovering = true
+    try:
+      if router.recovery.adapter == router.errorHandler:
+        step.response = takeResponse(router.recovery.action(req, err,
+            RouteParams(), RouteParams()), value)
+      else:
+        independentReply(req, request):
+          step.response = router.errorHandler(request, err)
+    except CatchableError:
+      value = newResponse(500, view("Internal Server Error"))
+
+proc settleRoute(router: Router, req: HttpRequest, step: var RouteStep,
+                 value: var HttpResponseBuilder,
+                 owner: CpsFuture[HttpResponseBuilder]): RouteStatus =
+  # The same action order applies whether the handler returned a value,
+  # a ready future, or a future that settled after the caller returned.
+  while true:
+    if step.response != nil:
+      if not step.response.finished: return rsWait
+      if step.response.isCancelled: return rsDone
+      if step.response.hasError:
+        let err = step.response.getError()
+        handleRouteError(router, req, step, value, err)
+        continue
+    if owner != nil and owner.finished: return rsDone
+    if step.before != nil:
+      let saved = move(step.before)
+      if step.response.continuesRoute:
+        step.response = nil
+        try:
+          if saved.preset:
+            value = move(saved.reply)
+            callRoute(router, req, RouteParams(), queryParamsView(req.path), nil, nil,
+                      saved.next, step, value, owner)
+          else:
+            callRoute(router, req, saved.pp, saved.qp, saved.immediate, saved.handler,
+                      saved.next, step, value, owner)
+        except CatchableError as err:
+          handleRouteError(router, req, step, value, err)
+        continue
+    if step.after > 0:
+      try:
+        applyAfter(router, req, step, value)
+      except CatchableError as err:
+        handleRouteError(router, req, step, value, err)
+      continue
+    break
+  if step.next >= 0:
+    let passed =
+      if step.response != nil: step.response.passesRoute()
+      else: value.passesRoute()
+    if passed:
+      step.passed = true
+      step.response = nil
+      value = default(HttpResponseBuilder)
+      return rsPass
+  if step.implicitHead:
+    if step.response != nil:
+      value = step.response.read()
+      step.response = nil
+    applyHead(value)
+  rsDone
+
+proc callFirst(route: RouteEntry, req: HttpRequest, pp, qp: RouteParams,
+               value: var HttpResponseBuilder): CpsFuture[HttpResponseBuilder] =
+  let action {.cursor.} = route.actions[0]
+  let layer {.cursor.} = route.compiledMiddlewares[0]
+  template callWith(next: HttpHandler) =
+    independentReply(req, request):
+      if action != nil:
+        return takeResponse(action(request, next), value)
+      return layer(request, next)
+
+  if route.prepared != nil and pp.empty and qp.empty:
+    callWith(route.prepared.invoke)
+  when declared(CpsPoll):
+    if route.sharedNextPlan != nil:
+      var binding = acquireNext()
+      var next = retainEndpoint(route, pp, qp, binding)
+      try:
+        callWith(next)
+      finally:
+        next = nil
+        retireNext(binding)
+  let rest = bindNext(route, retainEndpoint(route, pp, qp))
+  callWith(rest)
+
+proc startWrappedRoute(router: Router, route: RouteEntry, req: HttpRequest,
+                       pp, qp: RouteParams, step: var RouteStep,
+                       value: var HttpResponseBuilder) =
+  if route.bound == hookAction:
+    callRoute(router, req, pp, qp, route.immediate, route.handler, 0, step, value)
+    return
+  if route.actions.len != 0:
+    step.response = callFirst(route, req, pp, qp, value)
+    return
+  let wrapped =
+    if route.hasCompiledMiddlewares: route.compiledMiddlewares.len != 0
+    else: route.middlewares.len != 0 or router.beforeMiddlewares.len != 0 or
+          router.afterMiddlewares.len != 0
+  let original = route.handler == route.adapter
+  if wrapped:
+    if not original or not router.directHooksMatch(route):
+      step.response = runRoute(router, route, req, pp, qp)
+      return
+    callRoute(router, req, pp, qp, route.immediate, route.handler, 0, step, value)
+    return
+  if original and route.immediate != nil:
+    step.response = takeResponse(route.immediate(req, pp, qp), value)
+  else:
+    independentReply(req, request):
+      step.response = route.handler(request, pp, qp)
+
+proc fixedReply(response: sink HttpResponseBuilder): HttpHandler =
+  let saved = move(response)
+  result = proc(_: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    ownedResponse(saved)
+
+proc startFallback(router: Router, req: HttpRequest, step: var RouteStep,
+                   value: var HttpResponseBuilder, handler: HttpHandler = nil) =
+  step.next = -1
+  step.after = 0
+  step.recovering = false
+  try:
+    if router.beforeMiddlewares.len == 0 and router.globalMiddlewares.len == 0 and
+        router.afterMiddlewares.len == 0:
+      if handler != nil:
+        if router.missing.adapter == handler:
+          step.response = takeResponse(router.missing.action(req, RouteParams(),
+              RouteParams()), value)
+        else:
+          independentReply(req, request):
+            step.response = handler(request)
+    elif (handler == nil or handler == router.missing.adapter) and router.fallbackHooksMatch:
+      let action = if handler == nil: InlineRoute(nil) else: router.missing.action
+      callRoute(router, req, RouteParams(), queryParamsView(req.path), action, nil, 0,
+                step, value)
+    else:
+      let chain = router.beforeMiddlewares & router.globalMiddlewares & router.afterMiddlewares
+      let action = if handler != nil: handler else: fixedReply(move(value))
+      step.response = runMiddleware(chain, action, req)
+  except CatchableError as err:
+    handleRouteError(router, req, step, value, err)
+
+proc addMethod(allowed: var AllowedMethods, meth: string): bool =
+  # Preserve declaration order, including for nonstandard verbs.
+  let id =
+    case meth
+    of "GET": amGet
+    of "HEAD": amHead
+    of "POST": amPost
+    of "PUT": amPut
+    of "DELETE": amDelete
+    of "PATCH": amPatch
+    of "OPTIONS": amOptions
+    of "*":
+      allowed.seen = {amGet .. amOptions}
+      allowed.text = "GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS"
+      return true
+    else:
+      if meth in allowed.other: return false
+      allowed.other.add meth
+      amOther
+  if id != amOther and id in allowed.seen: return false
+  if allowed.seen == {}: allowed.text = newStringOfCap(48)
+  else: allowed.text.add ", "
+  allowed.seen.incl id
+  allowed.text.add meth
+
+proc fallback(router: Router, req: HttpRequest, parts: RequestParts,
+              step: var RouteStep, value: var HttpResponseBuilder) =
+  # If an explicit handler passed, there is no unsupported-method error.
+  let options = req.meth == "OPTIONS"
+  if options or not step.passed:
+    var allowed: AllowedMethods
+    if router.selectRoute != nil:
+      var ignored: RouteParams
+      discard router.selectRoute(req.meth, parts, ignored, addr allowed)
+    else:
+      for i in 0 ..< router.routes.len:
+        let route {.cursor.} = router.routes[i]
+        var ignored: RouteParams
+        if not matchParts(route.segments, parts, ignored, false): continue
+        if addMethod(allowed, route.meth): break
+    if allowed.seen != {}:
+      if amGet in allowed.seen: discard addMethod(allowed, "HEAD")
+      if options:
+        value = newResponse(204, "", @[("Allow", move(allowed.text)), ("Content-Length", "0")])
+      else:
+        discard addMethod(allowed, "OPTIONS")
+        value = newResponse(405, view("Method Not Allowed"), @[("Allow", move(allowed.text))])
+      startFallback(router, req, step, value)
+      return
+  if router.notFoundHandler == nil: value = newResponse(404, view("Not Found"))
+  startFallback(router, req, step, value, router.notFoundHandler)
+
+proc firstRoute(router: Router, verb: ByteView, parts: RequestParts,
+                step: RouteStep, pp: var RouteParams): int {.inline.} =
+  # A pass, including one after suspension, resumes at the following
+  # entry. An implicit HEAD retries only GET routes in declaration order.
+  if step.next == 0 and router.selectRoute != nil and
+      (not step.implicitHead or not step.passed):
+    # A matching catch-all already ran during explicit HEAD dispatch.
+    # After a pass, keep the exact GET-only continuation below.
+    let actual = if step.implicitHead: view("GET") else: verb
+    result = router.selectRoute(actual, parts, pp, nil)
+    if result >= 0: retainCaptures(pp, parts)
+    return
+  for i in step.next ..< router.routes.len:
+    let route {.cursor.} = router.routes[i]
+    if step.implicitHead:
+      if route.meth != "GET": continue
+    elif route.meth != verb and route.meth != "*":
+      continue
+    if matchParts(route.segments, parts, pp, false): return i
+    pp = default(RouteParams)
+  -1
+
+proc invokeWrapped(router: Router, req: HttpRequest, index: int, pp, qp: RouteParams,
+                   step: var RouteStep, output: var HttpResponseBuilder,
+                   owner: CpsFuture[HttpResponseBuilder]): RouteStatus =
+  try:
+    startWrappedRoute(router, router.routes[index], req, pp, qp, step, output)
+  except CatchableError as err:
+    handleRouteError(router, req, step, output, err)
+  settleRoute(router, req, step, output, owner)
+
+template invokeSelected(router, req, index, pp, qp, step, dest, owner,
+                        canFinish, action: untyped): RouteStatus =
+  # A closed router can invoke its named action without loading the adapter.
+  # The general scan supplies its installed action. Both use the same rules
+  # for exceptions, pass, pending responses and middleware.
+  block:
+    step.next = index + 1
+    step.recovering = false
+    if router.routes[index].bound != directAction:
+      invokeWrapped(router, req, index, pp, qp, step, dest, owner)
+    else:
+      try:
+        when typeof(action(req, pp, qp)) is HttpResponseBuilder:
+          dest = action(req, pp, qp)
+          if canFinish and not passesRoute(dest): return rsDone
+        elif declared(CpsPoll):
+          var reply = action(req, pp, qp)
+          if reply.future == nil:
+            dest = move(reply.value)
+            if canFinish and not passesRoute(dest): return rsDone
+          else:
+            step.response = move(reply.future)
+        else:
+          step.response = action(req, pp, qp)
+      except CatchableError as err:
+        handleRouteError(router, req, step, dest, err)
+      settleRoute(router, req, step, dest, owner)
+
+proc advanceRoute(router: Router, req: HttpRequest, step: var RouteStep,
+                  value: var HttpResponseBuilder,
+                  owner: CpsFuture[HttpResponseBuilder] = nil): RouteStatus =
+  if step.response != nil:
+    result = settleRoute(router, req, step, value, owner)
+    if result != rsPass: return
+  # Split once for the scan. A suspended handler that accepts the request
+  # returns above, without reparsing anything on resume.
+  let q = req.path.find('?')
+  let clean = if q >= 0: req.path[0 ..< q] else: req.path
+  let parts = splitRequestPath(clean)
+  let redirect = router.trailingSlash == tsbRedirect and clean.len > 1 and clean[^1] == '/'
+  var qp: RouteParams
+  var parsedQuery = false
+  while true:
+    while step.next < router.routes.len:
+      var pp: RouteParams
+      let i = firstRoute(router, req.meth, parts, step, pp)
+      if i < 0: break
+      if redirect and not step.implicitHead:
+        var target = clean[0 .. ^2].toString()
+        if q >= 0: target.add req.path[q .. ^1].toString()
+        value = redirectResponse(target, 301)
+        startFallback(router, req, step, value)
+        return settleRoute(router, req, step, value, owner)
+      if q >= 0 and not parsedQuery:
+        qp = queryParamsAt(req.path, q)
+        parsedQuery = true
+      result = invokeSelected(router, req, i, pp, qp, step, value, owner,
+                              owner == nil and not step.implicitHead,
+                              router.routes[i].immediate)
+      if result != rsPass: return
+    if step.implicitHead or req.meth != "HEAD": break
+    step.implicitHead = true
+    step.next = 0
+  fallback(router, req, parts, step, value)
+  result = settleRoute(router, req, step, value, owner)
+
+proc awaitRoute(router: Router, req: HttpRequest,
+                first: sink RouteStep): CpsFuture[HttpResponseBuilder] =
+  # Allocate one subscription only after a real suspension. A delayed pass
+  # replaces the active step, without retaining previous handlers.
   let output = newCpsFuture[HttpResponseBuilder]()
-  var active = first
-  # Only the completion or the cancellation callback may access the
-  # current step. A cancellation during scan is observed when it returns.
+  var active = move(first)
   var advancing: Atomic[bool]
   proc stop() =
     if output.isCancelled and not advancing.exchange(true, moAcquireRelease):
-      if not active.response.finished: active.response.cancel()
+      if active.response != nil and not active.response.finished: active.response.cancel()
   proc ready() =
     if advancing.exchange(true, moAcquireRelease) or output.finished: return
     try:
-      while true:
-        if active.next < 0 or active.response.isCancelled:
-          forwardResponse(output, active.response)
-        elif active.response.hasError():
-          output.complete(defaultErrorResponse(active.response.getError()))
-        elif not active.response.passesRoute():
-          forwardResponse(output, active.response)
+      var value: HttpResponseBuilder
+      let state = advanceRoute(router, req, active, value, output)
+      if state == rsWait:
+        advancing.store(false, moRelease)
+        if output.isCancelled: stop()
+        else: active.response.addCallback(ready)
+      elif not output.finished:
+        if active.response != nil: forwardResponse(output, active.response)
         else:
-          active = scan(active.next)
-          # A shared handler can settle after scan checks it. Observe
-          # that step's pass or failure before forwarding a terminal value.
-          if active.response.finished: continue
-          advancing.store(false, moRelease)
-          if output.isCancelled: stop()
-          else: active.response.addCallback(ready)
-        return
+          when declared(completeOwned): output.completeOwned(move(value))
+          else: output.complete(value)
     except CatchableError as err:
-      output.fail(err)
-  output.addCallback(stop)
+      if not output.finished: output.fail(err)
+  output.onRouteFailure(stop)
   active.response.addCallback(ready)
   output
 
-proc needsFullMatcher(segments: seq[PathSegment]): bool {.inline.} =
-  if segments.len == 0: return false
-  let last {.cursor.} = segments[segments.high]
-  last.kind == pskWildcard or (last.kind == pskParam and last.optional)
+proc pollRoutes(router: Router, req: HttpRequest,
+                value: var HttpResponseBuilder): CpsFuture[HttpResponseBuilder] =
+  var step: RouteStep
+  if router.canonical != nil:
+    case router.canonical(router, req, step, value)
+    of rsDone:
+      if step.response != nil: result = move(step.response)
+      return
+    of rsWait: return awaitRoute(router, req, move(step))
+    of rsPass: discard  # No match or explicit pass. Continue from step.next.
+  if advanceRoute(router, req, step, value) == rsWait:
+    return awaitRoute(router, req, move(step))
+  move(step.response)
 
-proc pendingDirectRoute(router: Router, req: HttpRequest, nextIndex: int,
-                        pending: CpsFuture[HttpResponseBuilder]):
-                        CpsFuture[HttpResponseBuilder] =
-  # Isolate the resume closure from direct synchronous dispatch.
-  proc resume(start: int): RouteStep =
-    (dispatchGeneral(router, req, start), -1)
-  awaitRoute((pending, nextIndex), resume)
-
-proc dispatch*(router: Router, req: HttpRequest): CpsFuture[HttpResponseBuilder] =
-  ## Find a matching route and invoke its handler with middleware chain.
-  ## Supports error recovery, pass (next-route), HEAD/OPTIONS auto-generation,
-  ## and trailing slash normalization.
-
-  # ---- Fast path for simple routes with no middleware ----
-  # Skip splitting, request enrichment and wrapper closures when possible.
-  if not router.methodOverrideEnabled and
-     router.trailingSlash == tsbIgnore and
-     router.errorHandler.isNil and
-     router.beforeMiddlewares.len == 0 and
-     router.afterMiddlewares.len == 0 and
-     router.globalMiddlewares.len == 0:
-    let qIdx = req.path.find('?')
-    let pathEnd = if qIdx >= 0: qIdx else: req.path.len
-    for i in 0 ..< router.routes.len:
-      let route {.cursor.} = router.routes[i]
-      if route.meth != req.meth and route.meth != "*": continue
-      # A preceding route with middleware or an optional suffix must
-      # have the chance to handle the request before a later literal.
-      if route.middlewares.len > 0 or route.compiledMiddlewares.len > 0 or
-          needsFullMatcher(route.segments):
-        break
-      var pathParams: RouteParams
-      if matchFastRoute(route.segments, req.path, pathEnd, pathParams):
-        # Direct handler call; literal routes need no parameter table allocation.
-        let qp = if qIdx >= 0: queryParamsView(req.path) else: RouteParams()
-        var resultFut: CpsFuture[HttpResponseBuilder]
-        if router.appState.isNil and router.templateRenderer.isNil:
-          # Skip HttpRequest copy when no enrichment needed
-          resultFut = route.handler(req, pathParams, qp)
-        else:
-          var enrichedReq = req
-          enrichedReq.appState = router.appState
-          enrichedReq.templateRenderer = router.templateRenderer
-          resultFut = route.handler(enrichedReq, pathParams, qp)
-        if not resultFut.finished():
-          return pendingDirectRoute(router, req, i + 1, resultFut)
-        if resultFut.isCancelled: return resultFut
-        if resultFut.hasError():
-          return completedFuture(defaultErrorResponse(resultFut.getError()))
-        if resultFut.passesRoute():
-          return dispatchGeneral(router, req, i + 1)
-        return resultFut
-
-  dispatchGeneral(router, req, 0)
-
-proc dispatchGeneral(router: Router, req: HttpRequest,
-                     firstRoute: int): CpsFuture[HttpResponseBuilder] =
-  # Keep the closures for middleware, fallback and pass handling here.
-  # Declaring them inside dispatch allocates their environment on every hit.
-  var req = req  # mutable copy for method override
+proc dispatchAdjusted(router: Router, req: HttpRequest,
+                      value: var HttpResponseBuilder): CpsFuture[HttpResponseBuilder] =
+  # Keep the mutable request copy off the path for unchanged requests.
+  var req = req
   req.appState = router.appState
   req.templateRenderer = router.templateRenderer
   if router.methodOverrideEnabled:
@@ -1265,227 +2144,109 @@ proc dispatchGeneral(router: Router, req: HttpRequest,
         if methodVal.len > 0:
           req.setMethod(methodVal.toUpperAscii)
 
-  # Pre-compute path info once
-  let qIdx = req.path.find('?')
-  let cleanPath = if qIdx >= 0: req.path[0 ..< qIdx] else: req.path
-  let pathParts = splitRequestPath(cleanPath)
+  pollRoutes(router, req, value)
 
-  # Lazy query params — only parsed when a route is actually matched
-  var qpParsed = false
-  var qp: RouteParams
-  proc getQp(): RouteParams =
-    if not qpParsed:
-      qp = queryParamsView(req.path)
-      qpParsed = true
-    qp
+proc dispatchPoll(router: Router, req: HttpRequest,
+                  value: var HttpResponseBuilder): CpsFuture[HttpResponseBuilder] {.inline.} =
+  if not router.methodOverrideEnabled and req.appState == router.appState and
+      req.templateRenderer == router.templateRenderer:
+    return pollRoutes(router, req, value)
+  dispatchAdjusted(router, req, value)
 
-  # Allocate the recovery closure only for a pending handler or a
-  # custom error response. A successful result already has a future.
-  proc recoverHandler(handlerFut: CpsFuture[HttpResponseBuilder],
-                      r: HttpRequest): CpsFuture[HttpResponseBuilder] =
-    let output = newCpsFuture[HttpResponseBuilder]()
-    if not handlerFut.finished: cancelWith(output, handlerFut)
-    handlerFut.addCallback(proc() =
-      if output.finished: return
-      if handlerFut.isCancelled:
-        output.cancel()
-      elif not handlerFut.hasError():
-        forwardResponse(output, handlerFut)
-      elif router.errorHandler.isNil:
-        output.complete(defaultErrorResponse(handlerFut.getError()))
-      else:
-        let recovered = router.errorHandler(r, handlerFut.getError())
-        if not recovered.finished: cancelWith(output, recovered)
-        recovered.addCallback(proc() =
-          if recovered.hasError():
-            output.complete(newResponse(500, "Internal Server Error"))
-          else:
-            forwardResponse(output, recovered)
-        )
-    )
-    output
+proc dispatch*(router: Router, req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+  ## Find a matching route and invoke its handler with middleware chain.
+  ## Supports error recovery, pass (next-route), HEAD/OPTIONS auto-generation,
+  ## and trailing slash normalization.
+  var value: HttpResponseBuilder
+  independentReply(req, request):
+    result = dispatchPoll(router, request, value)
+  if result == nil: result = ownedResponse(value)
 
-  proc invokeWithRecovery(middlewares: seq[Middleware], finalHandler: HttpHandler,
-                          r: HttpRequest, route: bool = false): CpsFuture[HttpResponseBuilder] =
-    let handlerFut =
-      case middlewares.len
-      of 0: finalHandler(r)
-      of 1: middlewares[0](r, finalHandler)
-      else: chainMiddleware(middlewares, finalHandler)(r)
-    if handlerFut.finished():
-      if handlerFut.isCancelled or not handlerFut.hasError(): return handlerFut
-      if router.errorHandler.isNil:
-        return completedFuture(defaultErrorResponse(handlerFut.getError()))
-    elif route and router.errorHandler.isNil:
-      # The pending route already has a callback for pass and error handling.
-      return handlerFut
-    recoverHandler(handlerFut, r)
-
-  # Helper: invoke a route with full middleware chain + error recovery
-  proc invokeRoute(route: RouteEntry, r: HttpRequest,
-                    pp: RouteParams,
-                    capturedQp: RouteParams): CpsFuture[HttpResponseBuilder] =
-    let capturedHandler = route.handler
-    let inner: HttpHandler = proc(r2: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
-      capturedHandler(r2, pp, capturedQp)
-    if route.hasCompiledMiddlewares:
-      return invokeWithRecovery(route.compiledMiddlewares, inner, r, true)
-    if router.beforeMiddlewares.len == 0 and router.afterMiddlewares.len == 0:
-      return invokeWithRecovery(route.middlewares, inner, r, true)
-    let allMw = router.beforeMiddlewares & route.middlewares & router.afterMiddlewares
-    invokeWithRecovery(allMw, inner, r, true)
-
-  # Helper: invoke fallback handlers (404/OPTIONS/notFound) through global middleware.
-  proc invokeFallback(finalHandler: HttpHandler): CpsFuture[HttpResponseBuilder] =
-    let fallbackMw = router.beforeMiddlewares & router.globalMiddlewares & router.afterMiddlewares
-    invokeWithRecovery(fallbackMw, finalHandler, req)
-
-  proc allowMethodsForPath(parts: seq[ByteView]): seq[string] =
-    for i in 0 ..< router.routes.len:
-      let route {.cursor.} = router.routes[i]
-      var pp: RouteParams
-      if not matchParts(route.segments, parts, pp, false):
-        continue
-      if route.meth == "*":
-        return @["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
-      if route.meth notin result:
-        result.add route.meth
-    if "GET" in result and "HEAD" notin result:
-      result.add "HEAD"
-    if result.len > 0 and "OPTIONS" notin result:
-      result.add "OPTIONS"
-
-  # 0. Trailing slash redirect — must happen before route matching
-  #    because matchRoute strips trailing slashes.
-  #    Run through fallback middleware chain for consistent headers/logging.
-  if router.trailingSlash == tsbRedirect and cleanPath.len > 1 and cleanPath[^1] == '/':
-    let altPath = cleanPath[0..^2].toString()
-    for i in 0 ..< router.routes.len:
-      let route {.cursor.} = router.routes[i]
-      if route.meth != req.meth and route.meth != "*": continue
-      var ignored: RouteParams
-      if matchParts(route.segments, pathParts, ignored, false):
-        let redir = if qIdx >= 0: altPath & req.path[qIdx .. ^1] else: altPath
-        let redirectHandler: HttpHandler =
-          proc(_: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
-            let fut = newCpsFuture[HttpResponseBuilder]()
-            fut.complete(redirectResponse(redir, 301))
-            return fut
-        return invokeFallback(redirectHandler)
-
-  # Only an unhandled method gets an Allow response. If handlers for
-  # this method all passed, continue to the not-found handler instead.
-  proc handleFallbacks(passed: bool): CpsFuture[HttpResponseBuilder] =
-    # OPTIONS auto-generation: collect allowed methods
-    if req.meth == "OPTIONS":
-      var methods: seq[string]
-      for i in 0 ..< router.routes.len:
-        let route {.cursor.} = router.routes[i]
-        var pp: RouteParams
-        if matchParts(route.segments, pathParts, pp, false):
-          if route.meth == "*":
-            methods = @["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
-            break
-          elif route.meth notin methods:
-            methods.add route.meth
-      if methods.len > 0:
-        if "GET" in methods and "HEAD" notin methods:
-          methods.add "HEAD"
-        let allowValue = methods.join(", ")
-        let autoOptionsHandler: HttpHandler =
-          proc(_: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
-            let fut = newCpsFuture[HttpResponseBuilder]()
-            fut.complete(newResponse(204, "", @[
-              ("Allow", allowValue),
-              ("Content-Length", "0")
-            ]))
-            return fut
-        return invokeFallback(autoOptionsHandler)
-
-    # Path splitting already strips leading and trailing slashes.
-    if not passed and req.meth != "OPTIONS":
-      let allowMethods = allowMethodsForPath(pathParts)
-      if allowMethods.len > 0:
-        let allowValue = allowMethods.join(", ")
-        let auto405Handler: HttpHandler =
-          proc(_: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
-            let fut = newCpsFuture[HttpResponseBuilder]()
-            fut.complete(newResponse(405, "Method Not Allowed", @[
-              ("Allow", allowValue)
-            ]))
-            return fut
-        return invokeFallback(auto405Handler)
-
-    # Not found
-    if router.notFoundHandler != nil:
-      return invokeFallback(router.notFoundHandler)
-    let defaultNotFound: HttpHandler =
-      proc(_: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
-        let fut = newCpsFuture[HttpResponseBuilder]()
-        fut.complete(newResponse(404, "Not Found"))
-        return fut
-    return invokeFallback(defaultNotFound)
-
-  # An implicit HEAD tries GET handlers in the same order and applies
-  # the body-length rule only once a handler has accepted the request.
-  var implicitHead = false
-  proc headResponse(source: CpsFuture[HttpResponseBuilder]): CpsFuture[HttpResponseBuilder] =
-    let output = newCpsFuture[HttpResponseBuilder]()
-    if not source.finished: cancelWith(output, source)
-    source.addCallback(proc() =
-      if output.finished: return
-      if source.hasError() or not implicitHead:
-        forwardResponse(output, source)
-      else:
-        var resp = source.read()
-        var filtered: seq[(string, string)]
-        for (k, v) in resp.headers:
-          if not eqCaseInsensitive(k, "content-length"):
-            filtered.add (k, v)
-        resp.headers = move(filtered)
-        resp.headers.add ("Content-Length", $resp.body.len)
-        resp.clearBody()
-        output.complete(resp)
-    )
-    output
-
-  # Snapshot the cursor instead of retaining a list of matching routes.
-  # A negative index marks a terminal response, including a fallback.
-  proc scan(start: int): RouteStep =
-    var passed = start > 0
-    var first = start
-    while true:
-      for i in first ..< router.routes.len:
-        let route {.cursor.} = router.routes[i]
-        if implicitHead:
-          if route.meth != "GET": continue
-        elif route.meth != req.meth and route.meth != "*":
-          continue
-        var pp: RouteParams
-        if not matchParts(route.segments, pathParts, pp, false): continue
-        let pending = invokeRoute(route, req, pp, getQp())
-        if not pending.finished(): return (pending, i + 1)
-        if pending.isCancelled: return (pending, -1)
-        if pending.hasError():
-          return (completedFuture(defaultErrorResponse(pending.getError())), -1)
-        if not pending.passesRoute(): return (pending, -1)
-        passed = true
-      if implicitHead or req.meth != "HEAD": break
-      implicitHead = true
-      first = 0
-    (handleFallbacks(passed), -1)
-
-  let first = scan(firstRoute)
-  let original = if first.next < 0: first.response else: awaitRoute(first, scan)
-  if req.meth == "HEAD" and (implicitHead or first.next >= 0):
-    return headResponse(original)
-  original
-
+# The public HttpHandler is a proc returning a future. Only our adapter may
+# exchange an inline result with the HTTP driver. Consume the slot before
+# running any application code so nested calls still return normal futures.
 proc toHandler*(router: Router): HttpHandler =
   ## Convert a Router into an HttpHandler closure for use with the server.
   let r = router
   result = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] {.closure.} =
+    let output = inlineResponse
+    if output != nil:
+      inlineResponse = nil
+      if inlineRouter != nil:
+        inlineRouter[] = r
+        inlineRouter = nil
+      return dispatchPoll(r, req, output[])
     dispatch(r, req)
+
+include ./private/route_match
+
+# Compare only the proc, never interpret or cast a closure environment.
+let adapterProc = rawProc(toHandler(nil))
+
+macro compiledHandler*(handler: HttpHandler): untyped =
+  ## Bind a named CPS procedure as a standalone HTTP handler. This lets
+  ## HTTP/1 consume a ready result directly. Calling the returned handler
+  ## still gives you a future. Dynamic callback expressions run once.
+  when declared(CpsPoll) and declared(transform.tryPollCpsCall):
+    var target = handler
+    while target.kind in {nnkHiddenStdConv, nnkHiddenSubConv}:
+      target = target[^1]
+    let req = genSym(nskParam, "request")
+    let call = transform.tryPollCpsCall(newCall(target, req))
+    if call != nil:
+      let action = genSym(nskProc, "invoke")
+      return quote do:
+        block:
+          proc `action`(`req`: HttpRequest): RouteOutcome {.closure.} =
+            `call`
+          bindAction(`handler`, `action`)
+  result = handler
+
+template acceptsInline(handler: HttpHandler): bool =
+  when declared(CpsPoll): rawProc(handler) == adapterProc or rawProc(handler) == actionProc
+  else: rawProc(handler) == adapterProc
+
+proc startHttpHandler*(handler: HttpHandler, req: HttpRequest,
+                       value: var HttpResponseBuilder,
+                       pending: var CpsFuture[HttpResponseBuilder]) =
+  ## A directly completed action leaves the caller's slot empty. Handlers
+  ## outside our adapters still receive the ordinary asynchronous contract.
+  if pending != nil:
+    raise newException(ValueError, "Expected an empty handler slot")
+  if not acceptsInline(handler):
+    independentReply(req, request):
+      pending = handler(request)
+    return
+  inlineResponse = addr value
+  try:
+    var response = handler(req)
+    if response != nil: pending = move(response)
+  finally:
+    inlineResponse = nil
+
+proc startHttpHandler*(handler: var ConnectionHandler, req: HttpRequest,
+                       value: var HttpResponseBuilder,
+                       pending: var CpsFuture[HttpResponseBuilder]) =
+  ## The adapter publishes its router before entering user code. The
+  ## router still applies the current settings and matches each request.
+  if handler.router != nil:
+    if pending != nil:
+      raise newException(ValueError, "Expected an empty handler slot")
+    var response = dispatchPoll(handler.router, req, value)
+    if response != nil: pending = move(response)
+  elif rawProc(handler.entry) == adapterProc:
+    inlineRouter = addr handler.router
+    try:
+      startHttpHandler(handler.entry, req, value, pending)
+    finally:
+      inlineRouter = nil
+  else:
+    startHttpHandler(handler.entry, req, value, pending)
+
+proc pollHttpHandler*(handler: HttpHandler, req: HttpRequest,
+                      value: var HttpResponseBuilder): CpsFuture[HttpResponseBuilder] =
+  ## Return nil with an inline value, otherwise retain the original future.
+  startHttpHandler(handler, req, value, result)
 
 # ============================================================
 # Sub-router mounting
@@ -1542,37 +2303,113 @@ proc mountHandler*(parent: var Router, prefix: string, handler: HttpHandler,
 # Example / built-in middleware
 # ============================================================
 
-proc logMiddleware*(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
-  ## Simple logging middleware — echoes method+path, calls next, echoes status.
-  echo req.meth & " " & req.path
-  let fut = next(req)
-  let resultFut = newCpsFuture[HttpResponseBuilder]()
-  fut.addCallback(proc() =
-    if fut.hasError():
-      echo "  -> ERROR: " & fut.getError().msg
-      resultFut.fail(fut.getError())
-    else:
-      let resp = fut.read()
-      echo "  -> " & $resp.statusCode
-      resultFut.complete(resp)
+type
+  ReplyEdit[T] = proc(original: HttpResponseBuilder, context: T,
+                      replacement: var HttpResponseBuilder): bool {.nimcall.}
+
+proc editLater[T](source: CpsFuture[HttpResponseBuilder], context: sink T,
+                  edit: ReplyEdit[T]): CpsFuture[HttpResponseBuilder] =
+  # Capture the operation only on a real wait. Keep the existing contract
+  # for user middleware. It may still hold and inspect the source future.
+  let output = newCpsFuture[HttpResponseBuilder]()
+  let saved = move(context)
+  source.addCallback(proc() =
+    if output.finished: return
+    if source.hasError:
+      output.fail(source.getError())
+      return
+    try:
+      when declared(readBorrowed):
+        let original {.cursor.} = source.readBorrowed()
+      else:
+        let original = source.read()
+      var replacement: HttpResponseBuilder
+      if edit(original, saved, replacement):
+        when declared(completeOwned): output.completeOwned(move(replacement))
+        else: output.complete(replacement)
+      else:
+        forwardResponse(output, source)
+    except CatchableError as err:
+      output.fail(err)
   )
-  return resultFut
+  output
+
+proc editResponse[T](source: CpsFuture[HttpResponseBuilder], context: sink T,
+                     edit: ReplyEdit[T]): CpsFuture[HttpResponseBuilder] =
+  if not source.finished: return editLater(source, move(context), edit)
+  if source.hasError: return failedFuture[HttpResponseBuilder](source.getError())
+  try:
+    when declared(readBorrowed):
+      let original {.cursor.} = source.readBorrowed()
+    else:
+      let original = source.read()
+    var replacement: HttpResponseBuilder
+    if edit(original, context, replacement): return ownedResponse(move(replacement))
+    source
+  except CatchableError as err:
+    failedFuture[HttpResponseBuilder](err)
+
+proc appendField(original: HttpResponseBuilder, field: (string, string),
+                 replacement: var HttpResponseBuilder): bool =
+  replacement = original
+  replacement.headers.add field
+  true
+
+type StatusObserver[T] = proc(context: T, status: int, failure: ref CatchableError) {.nimcall.}
+
+proc notifyStatus[T](source: CpsFuture[HttpResponseBuilder], context: T,
+                     observer: StatusObserver[T]): ref CatchableError =
+  try:
+    if source.hasError:
+      result = source.getError()
+      observer(context, 500, result)
+    else:
+      when declared(readBorrowed):
+        let code = source.readBorrowed().statusCode
+      else:
+        let code = source.read().statusCode
+      observer(context, code, nil)
+  except CatchableError as err:
+    result = err
+
+proc watchStatus[T](source: CpsFuture[HttpResponseBuilder], context: sink T,
+                    observer: StatusObserver[T]): CpsFuture[HttpResponseBuilder] =
+  let output = newCpsFuture[HttpResponseBuilder]()
+  let saved = context
+  source.addCallback(proc() =
+    # Observation belongs to the underlying operation, even when its caller
+    # has stopped waiting. Cancelling the wrapper leaves that operation alone.
+    let failure = notifyStatus(source, saved, observer)
+    if output.finished: return
+    if failure != nil: output.fail(failure)
+    else: forwardResponse(output, source)
+  )
+  output
+
+proc observeStatus*[T](source: CpsFuture[HttpResponseBuilder], context: sink T,
+                       observer: StatusObserver[T]): CpsFuture[HttpResponseBuilder] =
+  ## Observe a downstream status once and forward the response unchanged.
+  ## Ready successes return the original future. Errors are reported as 500
+  ## with the original exception. Own any data needed after suspension.
+  if not source.finished: return watchStatus(source, context, observer)
+  let failure = notifyStatus(source, context, observer)
+  if failure != nil: return failedFuture[HttpResponseBuilder](failure)
+  source
+
+proc logStatus(unused: bool, code: int, err: ref CatchableError) =
+  if err != nil: echo "  -> ERROR: ", err.msg
+  else: echo "  -> ", code
+
+proc logMiddleware*(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+  ## Log method and path, then the response status or error.
+  echo req.meth, " ", req.path
+  observeStatus(next(req), false, logStatus)
 
 proc corsMiddleware*(allowOrigin: string = "*"): Middleware =
   ## Simple CORS middleware that adds Access-Control-Allow-Origin.
   let origin = allowOrigin
   result = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.closure.} =
-    let fut = next(req)
-    let resultFut = newCpsFuture[HttpResponseBuilder]()
-    fut.addCallback(proc() =
-      if fut.hasError():
-        resultFut.fail(fut.getError())
-      else:
-        var resp = fut.read()
-        resp.headers.add ("Access-Control-Allow-Origin", origin)
-        resultFut.complete(resp)
-    )
-    return resultFut
+    editResponse(next(req), ("Access-Control-Allow-Origin", origin), appendField)
 
 proc corsMiddleware*(allowOrigins: seq[string],
                       allowMethods: seq[string] = @["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -1707,18 +2544,7 @@ proc requestIdMiddleware*(headerName: string = "X-Request-ID"): Middleware =
       let idNum = requestIdCounter.fetchAdd(1'u64, moRelaxed) + 1'u64
       reqId = "req-" & $idNum
     modReq.context[capturedHeader] = reqId
-    let fut = next(modReq)
-    let resultFut = newCpsFuture[HttpResponseBuilder]()
-    let capturedReqId = reqId
-    fut.addCallback(proc() =
-      if fut.hasError():
-        resultFut.fail(fut.getError())
-      else:
-        var resp = fut.read()
-        resp.headers.add (capturedHeader, capturedReqId)
-        resultFut.complete(resp)
-    )
-    return resultFut
+    editResponse(next(modReq), (capturedHeader, reqId), appendField)
 
 proc bodySizeLimitMiddleware*(maxBytes: int): Middleware =
   ## Reject requests with Content-Length exceeding maxBytes (413 Payload Too Large).
@@ -1783,31 +2609,27 @@ proc timeoutMiddleware*(timeoutMs: int): Middleware =
     if source.finished: return source
     pendingTimeout(source, timeoutMs)
 
+type AccessEntry = object
+  started: float
+  target, agent: string
+  combined: bool
+
+proc writeAccess(entry: AccessEntry, status: int, err: ref CatchableError) =
+  let ms = int((epochTime() - entry.started) * 1000)
+  if entry.combined and err == nil:
+    echo entry.target, " ", status, " ", ms, "ms \"", entry.agent, "\""
+  else:
+    echo entry.target, " ", status, " ", ms, "ms"
+
 proc accessLogMiddleware*(format: string = "combined"): Middleware =
-  ## Structured access log middleware. Logs method, path, status, and duration.
-  let capturedFormat = format
-  result = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.closure.} =
-    let startTime = epochTime()
-    let capturedMethod = req.meth
-    let capturedPath = req.path
-    let capturedIp = extractClientIp(req)
-    let fut = next(req)
-    let resultFut = newCpsFuture[HttpResponseBuilder]()
-    fut.addCallback(proc() =
-      let duration = (epochTime() - startTime) * 1000.0
-      if fut.hasError():
-        echo capturedIp & " " & capturedMethod & " " & capturedPath & " 500 " & $duration.int & "ms"
-        resultFut.fail(fut.getError())
-      else:
-        let resp = fut.read()
-        if capturedFormat == "combined":
-          let ua = req.getHeader("user-agent")
-          echo capturedIp & " " & capturedMethod & " " & capturedPath & " " & $resp.statusCode & " " & $duration.int & "ms \"" & ua.toString() & "\""
-        else:
-          echo capturedIp & " " & capturedMethod & " " & capturedPath & " " & $resp.statusCode & " " & $duration.int & "ms"
-        resultFut.complete(resp)
-    )
-    return resultFut
+  ## Log method, path, status and duration. Combined logs include the user agent.
+  let combined = format == "combined"
+  result = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+    # A pending handler may outlive the caller's borrowed request views.
+    var entry = AccessEntry(started: epochTime(), combined: combined)
+    entry.target = extractClientIp(req) & " " & req.meth & " " & req.path
+    if combined: entry.agent = req.getHeader("user-agent").toString()
+    observeStatus(next(req), move(entry), writeAccess)
 
 proc methodOverrideMiddleware*(): Middleware =
   ## Override HTTP method from _method form field or X-HTTP-Method-Override header.
@@ -1828,73 +2650,42 @@ proc methodOverrideMiddleware*(): Middleware =
           modReq.setMethod(methodVal.toUpperAscii)
     return next(modReq)
 
+type EncodingOptions = object
+  request: HttpRequest
+  minimum: int
+  level: CompressionLevel
+
+proc encodeBody(original: HttpResponseBuilder, options: EncodingOptions,
+                replacement: var HttpResponseBuilder): bool =
+  if original.control != rcNone or original.statusCode in [0, 204, 304] or
+      original.body.len < options.minimum or
+      original.getResponseHeader("content-encoding").len > 0:
+    return false
+  let ct = original.getResponseHeader("content-type")
+  if ct.len > 0 and not isCompressible(ct): return false
+  let accepted = options.request.getHeader("accept-encoding")
+  if accepted.len == 0: return false
+  let enc = bestEncoding(parseAcceptEncoding(accepted.toString()))
+  if enc == ceIdentity: return false
+
+  try:
+    let data = compress(original.body.toString(), enc, options.level)
+    if data.len >= original.body.len: return false
+    replacement.statusCode = original.statusCode
+    replacement.setBody(data)
+    for (name, value) in original.headers:
+      if cmpIgnoreCase(name, "content-length") != 0:
+        replacement.headers.add (name, value)
+    replacement.headers.add ("Content-Encoding", encodingName(enc))
+    replacement.headers.add ("Vary", "Accept-Encoding")
+    true
+  except CompressionError:
+    false
+
 proc compressionMiddleware*(minBodySize: int = 256,
                             level: CompressionLevel = clDefault): Middleware =
-  ## Factory returning a compression middleware that gzip/deflate/br/zstd
-  ## compresses response bodies based on Accept-Encoding.
-  let capturedMinSize = minBodySize
-  let capturedLevel = level
-  result = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] {.closure.} =
-    let fut = next(req)
-    let resultFut = newCpsFuture[HttpResponseBuilder]()
-    let capturedReq = req
-    fut.addCallback(proc() =
-      if fut.hasError():
-        resultFut.fail(fut.getError())
-        return
-
-      var resp = fut.read()
-
-      # Skip: control responses (SSE/WebSocket/pass/continue), no-content, not-modified
-      if resp.control != rcNone or resp.statusCode == 0 or resp.statusCode == 204 or resp.statusCode == 304:
-        resultFut.complete(resp)
-        return
-
-      # Skip: body too small
-      if resp.body.len < capturedMinSize:
-        resultFut.complete(resp)
-        return
-
-      # Skip: already has Content-Encoding
-      if resp.getResponseHeader("content-encoding").len > 0:
-        resultFut.complete(resp)
-        return
-
-      # Skip: content-type not compressible
-      let ct = resp.getResponseHeader("content-type")
-      if ct.len > 0 and not isCompressible(ct):
-        resultFut.complete(resp)
-        return
-
-      # Parse Accept-Encoding from request
-      let aeHeader = capturedReq.getHeader("accept-encoding")
-      if aeHeader.len == 0:
-        resultFut.complete(resp)
-        return
-
-      let accepted = parseAcceptEncoding(aeHeader.toString())
-      let enc = bestEncoding(accepted)
-      if enc == ceIdentity:
-        resultFut.complete(resp)
-        return
-
-      # Compress
-      try:
-        let compressed = compress(resp.body.toString(), enc, capturedLevel)
-        # Only use compressed version if it's actually smaller
-        if compressed.len < resp.body.len:
-          resp.setBody(compressed)
-          resp.headers.add ("Content-Encoding", encodingName(enc))
-          resp.headers.add ("Vary", "Accept-Encoding")
-          # Remove any existing Content-Length (will be recalculated)
-          var newHeaders: seq[(string, string)]
-          for (k, v) in resp.headers:
-            if k.toLowerAscii != "content-length":
-              newHeaders.add (k, v)
-          resp.headers = newHeaders
-      except CompressionError:
-        discard  # Fall through with uncompressed response
-
-      resultFut.complete(resp)
-    )
-    return resultFut
+  ## Compress negotiated response bodies only when doing so saves bytes.
+  result = proc(req: HttpRequest, next: HttpHandler): CpsFuture[HttpResponseBuilder] =
+    let source = next(req)
+    let options = EncodingOptions(request: req, minimum: minBodySize, level: level)
+    editResponse(source, options, encodeBody)

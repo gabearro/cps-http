@@ -36,38 +36,60 @@ proc remoteIp(client: TcpStream): string =
   ## Best-effort remote peer extraction for trusted proxy decisions.
   client.peerEndpoint().ip
 
-proc handleAcceptedConnection(server: HttpServer, client: TcpStream,
-                              tlsCtx: tls_server.TlsServerContext): CpsVoidFuture {.cps.} =
+proc closeAcceptedTls(client: TcpStream, handshake: CpsFuture[tls_server.TlsServerStream]) =
+  # tlsAccept owns the socket until cancellation or a successful handoff.
+  # A completed handshake may still be waiting for our continuation to run.
+  if not handshake.finished: handshake.cancel()
+  if not handshake.finished:
+    # A completion on the reactor already won the race with cancellation.
+    handshake.addCallback(proc() = closeAcceptedTls(client, handshake))
+  elif not handshake.hasError:
+    handshake.read().close()
+  elif not handshake.isCancelled:
+    # SSL initialization can fail before a TLS stream owns the socket.
+    client.close()
+
+proc serveAcceptedTls(server: HttpServer, handshake: CpsFuture[tls_server.TlsServerStream],
+                      peerIp: string): CpsVoidFuture {.cps.} =
+  let tlsStream = await handshake
+  if server.config.enableHttp2 and tlsStream.alpnProto == "h2":
+    # Transport closure lets HTTP/2 settle its stream and writer queues.
+    await handleHttp2Connection(tlsStream.AsyncStream, server.config,
+      server.handler, peerIp, addr server.shutdownStarted)
+  else:
+    # The HTTP/1 parser may be waiting on an application-owned response.
+    let serving = handleHttp1Connection(tlsStream.AsyncStream, server.config,
+                                       server.handler, peerIp)
+    defer:
+      if not serving.finished: serving.cancel()
+    await serving
+
+proc trackAcceptedConnection(server: HttpServer, client: TcpStream,
+                             tlsCtx: tls_server.TlsServerContext) =
   # Formatting the peer address allocates. Only proxy trust evaluation needs
   # it; the normal HTTP path keeps accepted connections entirely descriptor-
   # based until request bytes arrive.
   let peerIp =
     if server.config.trustedForwardedHeaders: remoteIp(client)
     else: ""
+  # Register cleanup here, even if cancellation beats the first scheduled
+  # CPS step. Track the plain HTTP/1 task directly: cancelling a wrapper
+  # does not automatically cancel an arbitrary future it is awaiting.
+  var accepted: CpsVoidFuture
   if server.config.useTls:
-    let tlsStream = await tls_server.tlsAccept(tlsCtx, client)
-    if server.config.enableHttp2 and tlsStream.alpnProto == "h2":
-      await handleHttp2Connection(
-        tlsStream.AsyncStream,
-        server.config,
-        server.handler,
-        peerIp,
-        addr server.shutdownStarted
-      )
-    else:
-      await handleHttp1Connection(
-        tlsStream.AsyncStream,
-        server.config,
-        server.handler,
-        peerIp
-      )
+    let handshake = tls_server.tlsAccept(tlsCtx, client)
+    accepted = serveAcceptedTls(server, handshake, peerIp)
+    if accepted.finished: closeAcceptedTls(client, handshake)
+    else: accepted.addCallback(proc() = closeAcceptedTls(client, handshake))
   else:
-    await handleHttp1Connection(
-      client.AsyncStream,
-      server.config,
-      server.handler,
-      peerIp
-    )
+    accepted = handleHttp1Connection(client.AsyncStream, server.config,
+                                     server.handler, peerIp)
+    if accepted.finished: client.close()
+    else: accepted.addCallback(proc() = client.close())
+  server.connGroup.spawn(accepted)
+  # The first request can invoke a handler synchronously, before spawn.
+  # Don't strand a connection if the handler reentered shutdown.
+  if server.shutdownStarted and not accepted.finished: accepted.cancel()
 
 proc connRefKey(conn: quic_connection.QuicConnection): pointer {.inline.} =
   ## Connection refs are stable for their lifetime and the close callback
@@ -561,8 +583,11 @@ proc start*(server: HttpServer): CpsVoidFuture {.cps.} =
         client.closeImmediately()
         return
 
-      server.connGroup.spawn(handleAcceptedConnection(server, client, tlsCtx))
+      server.trackAcceptedConnection(client, tlsCtx)
     , proc(err: ref CatchableError) =
+      # The listener temporarily disarms itself and retries. Existing
+      # connections must remain live so they can free descriptors.
+      if err of TcpAcceptPressureError: return
       if server.running:
         server.running = false
         if not server.acceptStopSignal.finished:
@@ -577,24 +602,40 @@ proc start*(server: HttpServer): CpsVoidFuture {.cps.} =
       tls_server.closeTlsServerContext(tlsCtx)
 
 proc shutdown*(server: HttpServer, drainTimeoutMs: int = 5000): CpsVoidFuture {.cps.} =
-  ## Stop accepting new connections.
-  ## Wait up to drainTimeoutMs for in-flight requests to complete.
-  ## Cancel remaining connections after timeout.
+  ## Stop accepting connections and run the shutdown hooks once.
+  ## Await the returned future to allow in-flight requests to drain.
+  ## A positive timeout yields to the scheduler. A nonpositive timeout
+  ## gives ready reactor callbacks one turn before cancellation.
+  ## Timeout, cancellation or a failed hook cancels remaining connections.
   if server.shutdownStarted:
     return  # Idempotent: already shutting down
   server.shutdownStarted = true
-  server.stop()
-  for cb in server.onShutdownCallbacks:
-    cb()
-  # Wait for active connections to drain, with a timeout
-  if server.connGroup.activeCount > 0:
-    let waitFut = server.connGroup.wait()
-    let timeoutFut = cpsSleep(drainTimeoutMs)
-    while not waitFut.finished and not timeoutFut.finished:
-      getEventLoop().tick()
-    if not waitFut.finished:
-      echo "Shutdown timeout: " & $server.connGroup.activeCount & " connections still active, cancelling"
-      server.connGroup.cancelAll()
+  let connections = server.connGroup
+  try:
+    server.stop()
+    for cb in server.onShutdownCallbacks:
+      cb()
+    if connections.activeCount > 0:
+      let drained = connections.wait()
+      if drainTimeoutMs <= 0:
+        # An already due deadline still gives ready reactor callbacks
+        # their historic turn before cancelling unfinished connections.
+        let due = cpsSleep(drainTimeoutMs)
+        try:
+          while not drained.finished and not due.finished:
+            getEventLoop().tick()
+        finally:
+          if not due.finished: due.cancel()
+      elif not drained.finished:
+        # Connection completion can be queued on this worker. Give it
+        # the scheduler back and retire the timer on any group outcome.
+        await sleepOrSignal(drainTimeoutMs, drained)
+      if not drained.finished:
+        echo "Shutdown timeout: " & $connections.activeCount & " connections still active, cancelling"
+  finally:
+    # A cancelled wait or a failed hook cannot leave the original group
+    # without an owner. Repeated shutdown calls are already no-ops.
+    if connections.activeCount > 0: connections.cancelAll()
 
 when defined(posix):
   proc shutdownOnSignal*(server: HttpServer, drainTimeoutMs: int = 5000): CpsVoidFuture {.cps.} =
