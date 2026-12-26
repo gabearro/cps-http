@@ -20,3 +20,7 @@ import cps/http/shared/masque as masque_shared
 
 export types, server, http1, http2, http3, webtransport_server, masque_server, webtransport_shared, masque_shared,
   router, sse, ws, chunked, compression, multipart
+
+when not defined(useBoringSSL):
+  import cps/http/server/webrtc as webrtc_server
+  export webrtc_server

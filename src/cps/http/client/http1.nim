@@ -175,8 +175,9 @@ proc parseHexChunkSize(token: string, parsed: var int): bool =
 proc statusHasNoBody(statusCode: int): bool {.inline.} =
   (statusCode >= 100 and statusCode < 200) or statusCode == 204 or statusCode == 304
 
-proc readChunkedBody(reader: BufferedReader): CpsFuture[string] {.cps.} =
+proc readChunkedBody(reader: BufferedReader, maxBytes: int): CpsFuture[string] {.cps.} =
   var bodyParts: seq[string]
+  var remaining = maxBytes
   var trailerBytes = 0
   var trailerCount = 0
   while true:
@@ -215,6 +216,9 @@ proc readChunkedBody(reader: BufferedReader): CpsFuture[string] {.cps.} =
         if not isValidHeaderValue(trailerVal):
           raise newException(ValueError, "Invalid chunk trailer line: " & trailerLine)
       break
+    if chunkSize > remaining:
+      raise newException(ValueError, "HTTP response body too large")
+    remaining -= chunkSize
     let data = await reader.readExact(chunkSize)
     bodyParts.add data
     let trailing = await reader.readExact(2)
@@ -286,8 +290,13 @@ proc sendRequest*(conn: Http1Connection, meth: string, path: string,
 
   conn.stream.write(req)
 
-proc recvResponse*(conn: Http1Connection, skipBody: bool = false): CpsFuture[HttpResponse] {.cps.} =
-  ## Receive an HTTP/1.1 response.
+proc recvResponse*(conn: Http1Connection, maxBodyBytes: int,
+                   skipBody: bool = false): CpsFuture[HttpResponse] {.cps.} =
+  ## Receive an HTTP/1.1 response subject to a cumulative byte limit. Count
+  ## informational bodies too. Discard the connection after any framing error.
+  if maxBodyBytes < 0:
+    raise newException(ValueError, "Invalid HTTP response body limit")
+  var remaining = maxBodyBytes
   var interimCount = 0
   while true:
     var resp = HttpResponse()
@@ -365,8 +374,12 @@ proc recvResponse*(conn: Http1Connection, skipBody: bool = false): CpsFuture[Htt
         var teTokens: seq[string]
         if not parseTransferEncodingTokens(transferEncoding, teTokens):
           raise newException(ValueError, "Unsupported Transfer-Encoding header")
-        discard await readChunkedBody(conn.reader)
+        let interim = await readChunkedBody(conn.reader, remaining)
+        remaining -= interim.len
       elif sawContentLength and parsedContentLength > 0:
+        if parsedContentLength > remaining:
+          raise newException(ValueError, "HTTP response body too large")
+        remaining -= parsedContentLength
         discard await conn.reader.readExact(parsedContentLength)
       inc interimCount
       if interimCount > 8:
@@ -384,17 +397,22 @@ proc recvResponse*(conn: Http1Connection, skipBody: bool = false): CpsFuture[Htt
       var teTokens: seq[string]
       if not parseTransferEncodingTokens(transferEncoding, teTokens):
         raise newException(ValueError, "Unsupported Transfer-Encoding header")
-      bodyStr = await readChunkedBody(conn.reader)
+      bodyStr = await readChunkedBody(conn.reader, remaining)
     elif sawContentLength:
       let cl = parsedContentLength
+      if cl > remaining:
+        raise newException(ValueError, "HTTP response body too large")
       if cl > 0:
         bodyStr = await conn.reader.readExact(cl)
     elif resp.httpVersion == "HTTP/1.0" or responseCloses:
       var bodyParts: seq[string]
       while true:
-        let chunk = await conn.reader.read(8192)
+        let chunk = await conn.reader.read(min(remaining, 8191) + 1)
         if chunk.len == 0:
           break
+        if chunk.len > remaining:
+          raise newException(ValueError, "HTTP response body too large")
+        remaining -= chunk.len
         bodyParts.add chunk
       bodyStr = bodyParts.join("")
     else:
@@ -402,6 +420,10 @@ proc recvResponse*(conn: Http1Connection, skipBody: bool = false): CpsFuture[Htt
 
     resp.body = bodyStr
     return resp
+
+proc recvResponse*(conn: Http1Connection, skipBody: bool = false): CpsFuture[HttpResponse] =
+  ## Receive an HTTP/1.1 response with the original unbounded body policy.
+  conn.recvResponse(high(int), skipBody)
 
 proc request*(conn: Http1Connection, meth: string, path: string,
               headers: seq[(string, string)] = @[],

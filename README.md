@@ -14,6 +14,7 @@ WebTransport, and connection state.
 - Connection pooling, redirects, cookies, and decompression
 - HTTPS with configurable browser fingerprint profiles
 - WebSocket and Server-Sent Events clients
+- Reliable, ordered WebRTC data channels with HTTP or application-defined signaling
 - Streaming request and response bodies
 
 ### Server
@@ -135,6 +136,20 @@ proc echo(): CpsVoidFuture {.cps.} =
 runCps(echo())
 ```
 
+## WebRTC data channels
+
+The client and server can exchange an SDP offer and answer over HTTP, or
+use an existing WebSocket or another signaling service. Each connection
+exposes one bidirectional binary `AsyncStream`. The ICE, STUN, SDP, SCTP
+and data channel logic is Nim. DTLS uses the same OpenSSL 3 backend as CPS
+TLS. There is no separate WebRTC runtime. See the [client and server
+examples](docs/webrtc.md) for signaling, address filtering and cleanup.
+Run `nimble testWebRtc` to exercise local peers and both runtime modes.
+
+This implementation gathers candidates before signaling. It supports
+direct UDP connections with optional STUN, without TURN relaying, media
+tracks or trickle ICE. Use authenticated signaling to protect fingerprints.
+
 ## TLS and HTTP/3
 
 The default TLS path uses OpenSSL. Browser-level TLS fingerprint details and
@@ -153,6 +168,9 @@ nim c -r -d:useBoringSSL your_program.nim
 | `cps/httpserver` | Server and router types |
 | `cps/http/server/dsl` | Declarative server DSL |
 | `cps/http/client/ws` | WebSocket client |
+| `cps/http/client/webrtc` | WebRTC initiator and HTTP offer exchange |
+| `cps/http/server/webrtc` | WebRTC responder and HTTP answer handler |
+| `cps/http/shared/webrtc` | WebRTC stream, SDP and connection lifecycle |
 | `cps/http/client/sse` | SSE client |
 | `cps/http/shared/http2` | HTTP/2 codec/state |
 | `cps/http/shared/http3` | HTTP/3 codec/state |

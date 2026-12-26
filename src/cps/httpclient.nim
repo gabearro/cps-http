@@ -25,3 +25,7 @@ export streams, tcp, buffered, proxy
 export tls, hpack, http1, http2, http3_shared, http3_connection, qpack, webtransport_shared, webtransport_client,
   http3_client,
   masque_shared, masque_client, client, fingerprint
+
+when not defined(useBoringSSL):
+  import cps/http/client/webrtc as webrtc_client
+  export webrtc_client

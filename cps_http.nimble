@@ -18,6 +18,12 @@ task checkDocs, "Verify developer documentation coverage":
 task docs, "Generate the HTML API reference":
   exec "python3 scripts/build_docs.py"
 
+task testWebRtc, "WebRTC data channels, HTTP signaling and cancellation on loopback":
+  let flags = " --threads:on --mm:atomicArc --nimcache:.nimcache/webrtc --outdir:.nimcache/webrtc"
+  for suite in ["webrtc_ice", "webrtc_dtls", "webrtc_sctp", "webrtc", "webrtc_signaling"]:
+    exec "nim c -r" & flags & " tests/http/test_" & suite & ".nim"
+  exec "nim c -r" & flags & " -d:testWebRtcMt tests/http/test_webrtc.nim"
+
 task test, "Run the project test suite":
   exec "nim c -r tests/http/test_compression.nim"
   exec "nim c -r tests/http/test_http_dsl.nim"

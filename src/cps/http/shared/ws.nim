@@ -57,6 +57,7 @@ type
     requireMaskedIncoming*: bool ## true on server receive path (clients must mask)
     maxFrameBytes*: int
     maxMessageBytes*: int
+    maxFragments*: int        ## Data frames per message, zero for no limit.
     compressEnabled*: bool     ## permessage-deflate negotiated
     clientNoContextTakeover*: bool
     serverNoContextTakeover*: bool
@@ -73,6 +74,24 @@ proc newWsProtocolError*(code: uint16, msg: string): ref WsProtocolError =
 
 proc isControlOpcode(opcode: WsOpcode): bool {.inline.} =
   opcode in {opClose, opPing, opPong}
+
+proc validWsText*(data: string): bool =
+  ## Check UTF-8 scalar values per RFC 3629. Some Nim versions validate
+  ## continuation bytes but admit overlong encodings or UTF-16 surrogates.
+  if validateUtf8(data) >= 0: return false
+  for i, c in data:
+    case c
+    of '\xe0':
+      if data[i+1] < '\xa0': return false
+    of '\xed':
+      if data[i+1] >= '\xa0': return false
+    of '\xf0':
+      if data[i+1] < '\x90': return false
+    of '\xf4':
+      if data[i+1] >= '\x90': return false
+    of '\xf5'..'\xff': return false
+    else: discard
+  true
 
 proc isValidCloseCode(code: uint16): bool {.inline.} =
   ## RFC 6455: wire close codes are 1000-4999 excluding reserved values.
@@ -170,6 +189,11 @@ proc recvFrame*(ws: WebSocket): CpsFuture[WsFrame] {.cps.} =
 
   var payloadLen = (b1 and 0x7F'u8).uint64
 
+  if isControlOpcode(frame.opcode) and (not frame.fin or frame.rsv1 or payloadLen > 125):
+    # Fail on the header alone, before waiting for a forbidden extension
+    # length, mask or payload.
+    raise newWsProtocolError(1002'u16, "Invalid WebSocket control frame")
+
   if payloadLen == 126:
     let extLen = await ws.reader.readExact(2)
     payloadLen = (extLen[0].byte.uint64 shl 8) or extLen[1].byte.uint64
@@ -185,7 +209,8 @@ proc recvFrame*(ws: WebSocket): CpsFuture[WsFrame] {.cps.} =
     if payloadLen <= 0xFFFF'u64:
       raise newWsProtocolError(1002'u16, "Non-minimal payload length encoding")
 
-  if ws.maxFrameBytes > 0 and payloadLen > ws.maxFrameBytes.uint64:
+  if payloadLen > high(int).uint64 or
+      (ws.maxFrameBytes > 0 and payloadLen > ws.maxFrameBytes.uint64):
     raise newWsProtocolError(1009'u16, "WebSocket frame exceeds configured max size")
 
   if frame.masked:
@@ -304,6 +329,7 @@ proc recvMessage*(ws: WebSocket): CpsFuture[WsMessage] {.cps.} =
   var msgData = ""
   var started = false
   var msgCompressed = false
+  var fragments = 0
   var pendingProtocolError: ref WsProtocolError = nil
 
   while true:
@@ -331,16 +357,11 @@ proc recvMessage*(ws: WebSocket): CpsFuture[WsMessage] {.cps.} =
       return WsMessage(kind: opClose, closeCode: closeCode, data: pendingProtocolError.msg)
     let op = frame.opcode
 
-    if isControlOpcode(op):
-      if not frame.fin:
-        await closeWithCode(ws, 1002'u16)
-        raise newWsProtocolError(1002'u16, "Control frames must not be fragmented")
-      if frame.payload.len > 125:
-        await closeWithCode(ws, 1002'u16)
-        raise newWsProtocolError(1002'u16, "Control frame payload exceeds 125 bytes")
-      if frame.rsv1:
-        await closeWithCode(ws, 1002'u16)
-        raise newWsProtocolError(1002'u16, "Control frames must not use RSV1")
+    if not isControlOpcode(op) and ws.maxFragments > 0:
+      inc fragments
+      if fragments > ws.maxFragments:
+        await closeWithCode(ws, 1009'u16)
+        raise newWsProtocolError(1009'u16, "Message exceeds configured fragment limit")
 
     case op
     of opPing:
@@ -365,7 +386,7 @@ proc recvMessage*(ws: WebSocket): CpsFuture[WsMessage] {.cps.} =
           raise newWsProtocolError(1002'u16, "Invalid close code")
         if frame.payload.len > 2:
           reason = frame.payload[2 .. ^1]
-          if validateUtf8(reason) >= 0:
+          if not validWsText(reason):
             await closeWithCode(ws, 1007'u16)
             raise newWsProtocolError(1007'u16, "Close reason must be valid UTF-8")
       # Send close response if we haven't already
@@ -408,7 +429,7 @@ proc recvMessage*(ws: WebSocket): CpsFuture[WsMessage] {.cps.} =
               raise newWsProtocolError(1009'u16, "Message exceeds configured max size")
             raise newWsProtocolError(1002'u16, "Invalid compressed message payload")
           msgData = decompressed
-        if msgOpcode == opText and validateUtf8(msgData) >= 0:
+        if msgOpcode == opText and not validWsText(msgData):
           await closeWithCode(ws, 1007'u16)
           raise newWsProtocolError(1007'u16, "Text message must be valid UTF-8")
         return WsMessage(kind: msgOpcode, data: msgData)
@@ -442,7 +463,7 @@ proc recvMessage*(ws: WebSocket): CpsFuture[WsMessage] {.cps.} =
               raise newWsProtocolError(1009'u16, "Message exceeds configured max size")
             raise newWsProtocolError(1002'u16, "Invalid compressed message payload")
           msgData = decompressed
-        if msgOpcode == opText and validateUtf8(msgData) >= 0:
+        if msgOpcode == opText and not validWsText(msgData):
           await closeWithCode(ws, 1007'u16)
           raise newWsProtocolError(1007'u16, "Text message must be valid UTF-8")
         return WsMessage(kind: msgOpcode, data: msgData)
@@ -453,7 +474,7 @@ proc recvMessage*(ws: WebSocket): CpsFuture[WsMessage] {.cps.} =
 
 proc sendText*(ws: WebSocket, data: string): CpsVoidFuture =
   ## Send a text message as a single frame.
-  if validateUtf8(data) >= 0:
+  if not validWsText(data):
     let fut = newCpsVoidFuture()
     fut.fail(newWsProtocolError(1007'u16, "Text message must be valid UTF-8"))
     return fut
@@ -478,7 +499,7 @@ proc sendClose*(ws: WebSocket, code: uint16 = 1000,
     let fut = newCpsVoidFuture()
     fut.fail(newWsProtocolError(1002'u16, "Invalid close code"))
     return fut
-  if reason.len > 0 and validateUtf8(reason) >= 0:
+  if reason.len > 0 and not validWsText(reason):
     let fut = newCpsVoidFuture()
     fut.fail(newWsProtocolError(1007'u16, "Close reason must be valid UTF-8"))
     return fut

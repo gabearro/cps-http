@@ -1014,5 +1014,66 @@ block testRejectDataSendAfterCloseStarted:
   listener.close()
   echo "PASS: reject data send after close started"
 
+proc suppliedStream(headers: string, terminated = true): AsyncStream =
+  # Reflect the random key and pipeline the first frame in the same read.
+  # There is no socket or name lookup behind this test transport.
+  let incoming = newBufferStream()
+  result = AsyncStream()
+  result.readProc = proc(s: AsyncStream, size: int): CpsFuture[string] =
+    incoming.read(size)
+  result.writeProc = proc(s: AsyncStream, request: string): CpsVoidFuture =
+    doAssert request.startsWith("GET /signal?value=%2F HTTP/1.1\r\nHost: [::1]:443\r\n")
+    doAssert "Sec-WebSocket-Extensions" notin request
+    var key: string
+    for line in request.split("\r\n"):
+      if line.startsWith("Sec-WebSocket-Key: "): key = line[19..^1]
+    doAssert key.len == 24
+    let response = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n" &
+      "Upgrade: websocket\r\nSec-WebSocket-Accept: " & computeAcceptKey(key) & "\r\n" &
+      headers & (if terminated: "\r\n\x81\x02ok" else: "")
+    result = incoming.write(response)
+    incoming.signalEof()
+
+block testCallerSuppliedStream:
+  let selected = "Sec-WebSocket-Protocol: chat\r\n"
+  let prepared = suppliedStream(selected)
+  let socket = runCps(wsUpgrade(prepared, "::1", 443, "/signal?value=%2F",
+    @[("Sec-WebSocket-Protocol", "chat, samples")], enableCompression = false))
+  doAssert socket.stream == prepared and socket.isMasked and not socket.compressEnabled
+  let message = runCps(socket.recvMessage())
+  doAssert message.kind == opText and message.data == "ok"
+  for bad in [suppliedStream(selected), suppliedStream("", false),
+              suppliedStream("Sec-WebSocket-Extensions: \r\n")]:
+    let operation = wsUpgrade(bad, "::1", 443, "/signal?value=%2F", enableCompression = false)
+    runCps(waitAll([operation]))
+    doAssert operation.hasError and operation.getError() of WsError
+    doAssert not bad.closed # The caller still owns the stream.
+  echo "PASS: supplied WebSocket stream, origin authority, buffered frame and strict upgrade"
+
+block testScalarValues:
+  for invalid in ["\xe0\x80\x80", "\xed\xa0\x80", "\xf0\x8f\xbf\xbf",
+                  "\xf4\x90\x80\x80", "\xf5\x80\x80\x80"]:
+    doAssert not validWsText(invalid)
+  for valid in ["", "\xe0\xa0\x80", "\xed\x9f\xbf", "\xf0\x90\x80\x80", "\xf4\x8f\xbf\xbf"]:
+    doAssert validWsText(valid)
+  echo "PASS: UTF-8 scalar boundaries"
+
+block testFrameLimits:
+  let stream = newBufferStream()
+  let socket = WebSocket(stream: stream, reader: newBufferedReader(stream), maxFragments: 2)
+  runCps(stream.write("\x01\x00\x00\x00\x80\x00"))
+  let fragments = socket.recvMessage()
+  runCps(waitAll([fragments]))
+  doAssert fragments.hasError and fragments.getError() of WsProtocolError
+  doAssert cast[ref WsProtocolError](fragments.getError()).closeCode == 1009
+  let invalid = newBufferStream()
+  let control = WebSocket(stream: invalid, reader: newBufferedReader(invalid))
+  runCps(invalid.write("\x89\x7f")) # No extended length or payload is needed to reject.
+  let frame = control.recvFrame()
+  runCps(waitAll([frame]))
+  doAssert frame.hasError and frame.getError() of WsProtocolError
+  doAssert cast[ref WsProtocolError](frame.getError()).closeCode == 1002
+  echo "PASS: bounded WebSocket fragmentation and early control rejection"
+
 echo ""
 echo "All WebSocket hardening tests passed!"

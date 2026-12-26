@@ -1,6 +1,7 @@
 ## WebSocket Client - Connect
 ##
-## Client-side WebSocket connection establishment over plain TCP and TLS.
+## Client-side WebSocket connection establishment over plain TCP, TLS or
+## an existing stream supplied by a caller with a custom connection policy.
 
 import std/[strutils, sysrand, base64]
 import cps/runtime
@@ -65,8 +66,7 @@ proc validateRequestInputs(host: string, path: string, extraHeaders: seq[(string
   for c in path:
     if ord(c) < 0x21 or ord(c) == 0x7F:
       raise newException(WsError, "Invalid WebSocket request target")
-  let hostVal = host.strip()
-  if hostVal.len == 0 or not isValidHeaderValue(hostVal):
+  if host.len == 0 or host.find({'\0'..' ', '\127'}) >= 0:
     raise newException(WsError, "Invalid WebSocket host value")
   for (k, v) in extraHeaders:
     if not isValidHeaderName(k):
@@ -143,19 +143,20 @@ proc hasUnsupportedDeflateParams(header: string): bool =
 
 proc readAndValidateUpgradeResponse(reader: BufferedReader, wsKey: string,
                                     enableCompression: bool,
-                                    errorPrefix: string):
+                                    offeredProtocols: seq[string]):
     CpsFuture[tuple[enabled: bool, serverNoCtx: bool, clientNoCtx: bool]] {.cps.} =
   let statusLine = await reader.readLine(maxLen = wsMaxStatusLineSize + 1)
   if statusLine.len > wsMaxStatusLineSize:
-    raise newException(WsError, errorPrefix & "status line too long")
-  if not isSwitchingProtocolsStatus(statusLine):
-    raise newException(WsError, errorPrefix & statusLine)
+    raise newException(WsError, "WebSocket status line too long")
+  if not isSwitchingProtocolsStatus(statusLine) or not isValidHeaderValue(statusLine):
+    raise newException(WsError, "WebSocket upgrade failed")
 
   let expectedAccept = computeAcceptKey(wsKey)
   var acceptHeaders: seq[string] = @[]
   var wsExtHeaders: seq[string] = @[]
   var upgradeHeaders: seq[string] = @[]
   var connectionHeaders: seq[string] = @[]
+  var selectedProtocol = false
   var headerCount = 0
   var totalHeaderBytes = 0
   while true:
@@ -163,6 +164,8 @@ proc readAndValidateUpgradeResponse(reader: BufferedReader, wsKey: string,
     if line.len > wsMaxHeaderLineSize:
       raise newException(WsError, "WebSocket response headers too large")
     if line == "":
+      if reader.atEof:
+        raise newException(WsError, "Incomplete WebSocket response headers")
       break
     inc headerCount
     totalHeaderBytes += line.len
@@ -176,14 +179,20 @@ proc readAndValidateUpgradeResponse(reader: BufferedReader, wsKey: string,
     let hdrKey = line.substr(0, colonPos - 1)
     if hdrKey != hdrKey.strip() or not isValidHeaderName(hdrKey):
       raise newException(WsError, "Invalid WebSocket response header line")
-    let hdrVal = line[colonPos + 1 .. ^1].strip()
+    let hdrVal = line[colonPos + 1 .. ^1].strip(chars = {' ', '\t'})
     if not isValidHeaderValue(hdrVal):
       raise newException(WsError, "Invalid WebSocket response header line")
     let hdrKeyLower = hdrKey.toLowerAscii
     if hdrKeyLower == "sec-websocket-accept":
       acceptHeaders.add(hdrVal)
     elif hdrKeyLower == "sec-websocket-extensions":
+      if hdrVal.len == 0:
+        raise newException(WsError, "Empty WebSocket extension")
       wsExtHeaders.add(hdrVal)
+    elif hdrKeyLower == "sec-websocket-protocol":
+      if selectedProtocol or not isValidHeaderName(hdrVal) or hdrVal notin offeredProtocols:
+        raise newException(WsError, "Unexpected WebSocket subprotocol")
+      selectedProtocol = true
     elif hdrKeyLower == "upgrade":
       upgradeHeaders.add(hdrVal)
     elif hdrKeyLower == "connection":
@@ -199,8 +208,7 @@ proc readAndValidateUpgradeResponse(reader: BufferedReader, wsKey: string,
     raise newException(WsError, "Missing or duplicate Sec-WebSocket-Accept header")
   let gotAccept = acceptHeaders[0]
   if gotAccept != expectedAccept:
-    raise newException(WsError, "Invalid Sec-WebSocket-Accept: expected " &
-                       expectedAccept & ", got " & gotAccept)
+    raise newException(WsError, "Invalid Sec-WebSocket-Accept")
 
   let wsExtResp = wsExtHeaders.join(",")
   if wsExtResp.len == 0:
@@ -217,20 +225,18 @@ proc readAndValidateUpgradeResponse(reader: BufferedReader, wsKey: string,
     raise newException(WsError, "Unsupported WebSocket extensions in response: " & wsExtResp)
   return extParsed
 
-proc wsConnect*(host: string, port: int, path: string = "/",
+proc wsUpgrade*(stream: AsyncStream, host: string, port: int, path: string = "/",
                 extraHeaders: seq[(string, string)] = @[],
-                enableCompression: bool = true,
-                proxy: seq[ProxyConfig] = @[]): CpsFuture[WebSocket] {.cps.} =
-  ## Connect to a WebSocket server (plain TCP, no TLS).
-  ## When `proxy` is non-empty, tunnels through the proxy chain first.
+                enableCompression: bool = true): CpsFuture[WebSocket] {.cps.} =
+  ## Perform the HTTP/1.1 WebSocket upgrade over an already connected
+  ## stream. The caller owns the stream on success and failure, and must
+  ## authenticate TLS first for WSS. Supply the origin host, not a proxy
+  ## or a resolved address. The reader retains any coalesced frames.
   validateRequestInputs(host, path, extraHeaders)
-  var tcpStream: AsyncStream
-  if proxy.len > 0:
-    let ps: ProxyStream = await proxyChainConnect(proxy, host, port)
-    tcpStream = ps.AsyncStream
-  else:
-    let conn: TcpStream = await tcpConnect(host, port)
-    tcpStream = conn.AsyncStream
+  if port notin 1..65535:
+    raise newException(WsError, "Invalid WebSocket port")
+  let authority = if ':' in host and host[0] != '[': "[" & host & "]" else: host
+  var offeredProtocols: seq[string]
 
   # Generate random key
   let randomBytes = urandom(16)
@@ -238,7 +244,7 @@ proc wsConnect*(host: string, port: int, path: string = "/",
 
   # Build upgrade request
   var reqStr = "GET " & path & " HTTP/1.1\r\n"
-  reqStr &= "Host: " & host & ":" & $port & "\r\n"
+  reqStr &= "Host: " & authority & ":" & $port & "\r\n"
   reqStr &= "Upgrade: websocket\r\n"
   reqStr &= "Connection: Upgrade\r\n"
   reqStr &= "Sec-WebSocket-Key: " & wsKey & "\r\n"
@@ -246,18 +252,21 @@ proc wsConnect*(host: string, port: int, path: string = "/",
   if enableCompression:
     reqStr &= "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n"
   for (k, v) in extraHeaders:
+    if k.cmpIgnoreCase("Sec-WebSocket-Protocol") == 0:
+      for name in v.split(','):
+        offeredProtocols.add(name.strip())
     reqStr &= k & ": " & v & "\r\n"
   reqStr &= "\r\n"
 
-  await tcpStream.write(reqStr)
+  await stream.write(reqStr)
 
-  let reader = newBufferedReader(tcpStream)
+  let reader = newBufferedReader(stream)
 
   let extParsed = await readAndValidateUpgradeResponse(
-    reader, wsKey, enableCompression, "WebSocket upgrade failed: ")
+    reader, wsKey, enableCompression, offeredProtocols)
 
   let ws = WebSocket(
-    stream: tcpStream,
+    stream: stream,
     reader: reader,
     isMasked: true,
     requireMaskedIncoming: false,
@@ -269,6 +278,26 @@ proc wsConnect*(host: string, port: int, path: string = "/",
   )
   ws.initWsMtFields()
   return ws
+
+proc wsConnect*(host: string, port: int, path: string = "/",
+                extraHeaders: seq[(string, string)] = @[],
+                enableCompression: bool = true,
+                proxy: seq[ProxyConfig] = @[]): CpsFuture[WebSocket] {.cps.} =
+  ## Connect to a WebSocket server (plain TCP, no TLS).
+  ## When `proxy` is non-empty, tunnels through the proxy chain first.
+  validateRequestInputs(host, path, extraHeaders)
+  var stream: AsyncStream
+  if proxy.len > 0:
+    let ps: ProxyStream = await proxyChainConnect(proxy, host, port)
+    stream = ps.AsyncStream
+  else:
+    let conn: TcpStream = await tcpConnect(host, port)
+    stream = conn.AsyncStream
+  try:
+    return await wsUpgrade(stream, host, port, path, extraHeaders, enableCompression)
+  except CatchableError as err:
+    stream.close()
+    raise err
 
 proc wssConnect*(host: string, port: int, path: string = "/",
                  extraHeaders: seq[(string, string)] = @[],
@@ -286,44 +315,12 @@ proc wssConnect*(host: string, port: int, path: string = "/",
     conn = ps.getUnderlyingTcpStream()
   else:
     conn = await tcpConnect(host, port)
-  let tlsStream: TlsStream = newTlsStream(conn, host, @["http/1.1"], tlsFingerprint)  # WebSocket requires HTTP/1.1
-  await tlsConnect(tlsStream)
-  let stream: AsyncStream = tlsStream.AsyncStream
-
-  # Generate random key
-  let randomBytes = urandom(16)
-  let wsKey = base64.encode(randomBytes)
-
-  # Build upgrade request
-  var reqStr = "GET " & path & " HTTP/1.1\r\n"
-  reqStr &= "Host: " & host & ":" & $port & "\r\n"
-  reqStr &= "Upgrade: websocket\r\n"
-  reqStr &= "Connection: Upgrade\r\n"
-  reqStr &= "Sec-WebSocket-Key: " & wsKey & "\r\n"
-  reqStr &= "Sec-WebSocket-Version: " & WsVersion & "\r\n"
-  if enableCompression:
-    reqStr &= "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n"
-  for (k, v) in extraHeaders:
-    reqStr &= k & ": " & v & "\r\n"
-  reqStr &= "\r\n"
-
-  await stream.write(reqStr)
-
-  let reader = newBufferedReader(stream)
-
-  let extParsed = await readAndValidateUpgradeResponse(
-    reader, wsKey, enableCompression, "WSS upgrade failed: ")
-
-  let ws = WebSocket(
-    stream: stream,
-    reader: reader,
-    isMasked: true,
-    requireMaskedIncoming: false,
-    maxFrameBytes: 16 * 1024 * 1024,
-    maxMessageBytes: 64 * 1024 * 1024,
-    compressEnabled: extParsed.enabled,
-    serverNoContextTakeover: extParsed.serverNoCtx,
-    clientNoContextTakeover: extParsed.clientNoCtx
-  )
-  ws.initWsMtFields()
-  return ws
+  var stream: TlsStream
+  try:
+    stream = newTlsStream(conn, host, @["http/1.1"], tlsFingerprint)
+    await tlsConnect(stream)
+    return await wsUpgrade(stream, host, port, path, extraHeaders, enableCompression)
+  except CatchableError as err:
+    if stream != nil: stream.close()
+    else: conn.close()
+    raise err
