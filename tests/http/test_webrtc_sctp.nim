@@ -158,6 +158,117 @@ block loss:
   doAssert a.bufferedAmount == 0 and not a.recovering and a.nextTimeoutMs(30) == -1
   echo "PASS: SACK fast retransmit repairs just one hole, duplicate SACKs cannot trigger a retry"
 
+block burstLoss:
+  # Fill a grown congestion window and lose a whole burst on a path with
+  # small socket buffers. A single SACK reports three noncontiguous islands.
+  # A fourth packet arrives after we have already scheduled retransmission.
+  let (a,b) = pair(firstTsn = high(uint32) - 5)
+  let payload = repeat("t", 32 * MaxPayload)
+  a.cwnd = 32 * (SctpMtu - Common)
+  doAssert a.send(0, 53, payload)
+  var packets: seq[string]
+  for i in 0..<8: packets.add(a.step(10))
+  doAssert packets.len == 32
+  for i in [2, 11, 24]: b.receive(packets[i], 11)
+  a.receive(b.only(11, CSack), 12)
+  doAssert a.step(1009).len == 0
+  let retry = a.only(1010, CData)
+  doAssert retry == packets[0]
+  doAssert a.flight == SctpMtu - Common and a.inFlightBytes == MaxPayload
+  doAssert a.send(0, 53, "new data")
+  doAssert a.step(1010).len == 0 and a.nextTimeoutMs(1010) == 2000
+  b.receive(packets[7], 1011)
+  b.receive(retry, 1011)
+  a.receive(b.only(1011, CSack), 1012)
+  var now = 1013'i64
+  var expected = 1
+  while a.bufferedAmount > 0:
+    let batch = a.step(now)
+    doAssert batch.len in 1..MaxBurst
+    for p in batch:
+      if expected in [2, 7, 11, 24]: inc expected
+      if expected < packets.len: doAssert p == packets[expected]
+      inc expected
+      b.receive(p, now + 1)
+    a.receive(b.only(now + 1, CSack), now + 2)
+    now += 3
+    doAssert now < 1150
+  doAssert expected == 33 and a.flight == 0 and a.inFlightBytes == 0
+  doAssert a.nextTimeoutMs(now) == -1
+  b.expect(0, 53, payload)
+  b.expect(0, 53, "new data")
+  echo "PASS: one T3 timeout recovers a burst, skips late and gap ACKs and sends new DATA last"
+
+block repeatedBurstLoss:
+  let (a,b) = pair()
+  let payload = repeat("u", 4 * MaxPayload)
+  doAssert a.send(0, 53, payload)
+  let batch = a.step(10)
+  doAssert batch.len == 4 and a.only(1010, CData) == batch[0]
+  doAssert a.step(3009).len == 0 and a.only(3010, CData) == batch[0]
+  doAssert a.nextTimeoutMs(3010) == 4000
+  # A delayed cumulative ACK can cover DATA still waiting for its retry.
+  for i in 0..2: b.receive(batch[i], 3011)
+  a.receive(b.only(3011, CSack), 3012)
+  doAssert a.flight == 0 and a.inFlightBytes == 0
+  doAssert a.nextTimeoutMs(3012) == 0 and a.only(3012, CData) == batch[3]
+  doAssert a.flight == SctpMtu - Common and a.inFlightBytes == MaxPayload
+  b.receive(batch[3], 3013)
+  a.receive(b.only(3013, CSack), 3014)
+  b.expect(0, 53, payload)
+  doAssert a.flight == 0 and a.inFlightBytes == 0 and a.nextTimeoutMs(3014) == -1
+  echo "PASS: repeated timeout backs off and late cumulative ACKs cancel queued retries"
+
+block multiFastLoss:
+  let (a,b) = pair()
+  let payload = repeat("m", 16 * MaxPayload)
+  let mtu = SctpMtu - Common
+  a.cwnd = 16 * mtu
+  doAssert a.send(0, 53, payload)
+  var packets: seq[string]
+  for i in 0..<4: packets.add(a.step(10))
+  for i in 13..15:
+    b.receive(packets[i], i)
+    a.receive(b.only(i, CSack), i + 1)
+  doAssert a.recovering and a.retryPending == 13 and a.flight == 0
+  var index = 0
+  while a.nextTimeoutMs(17) == 0:
+    let batch = a.step(17)
+    doAssert batch.len in 1..MaxBurst
+    for p in batch:
+      doAssert p == packets[index]
+      inc index
+    doAssert a.flight < a.cwnd + mtu
+  doAssert a.flight >= a.cwnd and a.retryPending > 0
+  doAssert a.step(18).len == 0 and a.nextTimeoutMs(18) > 0
+  for i in 0..<index: b.receive(packets[i], 19)
+  a.receive(b.only(19, CSack), 20)
+  var now = 21'i64
+  transfer(a, b, now)
+  b.expect(0, 53, payload)
+  doAssert a.retryPending == 0 and not a.recovering
+  echo "PASS: multiple fast retries fit the reduced congestion window without timer spin"
+
+block retryWindow:
+  let (a,b) = pair()
+  let payload = repeat("w", 4 * MaxPayload)
+  doAssert a.send(0, 53, payload)
+  discard a.step(10)
+  b.receive(a.only(1010, CData), 1011)
+  var closedWindow = b.only(1011, CSack)
+  for i in 20..23: closedWindow[i] = '\0'
+  closedWindow.finishPacket()
+  a.receive(closedWindow, 1012)
+  doAssert a.peerWindow == 0 and a.retryPending == 3 and a.flight == 0
+  doAssert a.step(1012).len == 0 and a.nextTimeoutMs(1012) > 0
+  a.receive(b.sack(), 1013)
+  doAssert a.nextTimeoutMs(1013) == 0
+  var now = 1014'i64
+  transfer(a, b, now)
+  b.expect(0, 53, payload)
+  doAssert a.flight == 0 and a.inFlightBytes == 0
+  echo "PASS: queued timeout retries wait for the advertised window to reopen"
+
 block retries:
   let (a,b) = pair()
   doAssert a.send(0, 53, "reliable")
@@ -278,7 +389,7 @@ block staleSacks:
   doAssert a.only(18, CData) == packets[0]
   b.receive(packets[0], 19)
   a.receive(b.only(19, CSack), 20)
-  doAssert a.flight == 0 and a.inFlightBytes == 0 and a.fastPending == 0
+  doAssert a.flight == 0 and a.inFlightBytes == 0 and a.retryPending == 0
   echo "PASS: stale SACKs cannot multiply loss reports or charge payload twice"
 
 block reopened:

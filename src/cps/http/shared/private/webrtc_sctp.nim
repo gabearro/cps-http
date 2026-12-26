@@ -73,12 +73,17 @@ type
     flags: int
     data: string
 
+  # A chunk retained for a cumulative ACK is not necessarily in flight.
+  # Queued retries and selective ACKs both release congestion and rwnd credit.
+  TxState = enum txIdle, txFlying, txSacked, txRetry
+
   Outgoing = object
     packet: string
     size: int
     sentAt: int64
     misses: int
-    sacked, acknowledgedOnce, retransmitted, fast: bool
+    state: TxState
+    acknowledgedOnce, retransmitted: bool
 
   SctpAssociation* = ref object
     phase: Phase
@@ -107,7 +112,8 @@ type
     outgoing: Deque[Outgoing] # Sent prefix retained until cumulative acknowledgement.
     sent, buffered, flight, inFlightBytes: int
     selective: bool
-    fastPending: int
+    retryPending, retryHead: int
+    fastAllowance: bool
     peerWindow, cwnd, threshold, credit: int
     timer, probeAt, rto, srtt, variance: int64
     retries: int
@@ -242,7 +248,10 @@ proc terminate(a: SctpAssociation, reason = "") =
   for m in a.received: a.rxBytes += m.data.len
   a.buffered = 0
   a.sent = 0
-  a.fastPending = 0
+  a.flight = 0
+  a.inFlightBytes = 0
+  a.retryPending = 0
+  a.fastAllowance = false
   a.sackPending = false
 
 proc abortAssociation(a: SctpAssociation, reason: string) =
@@ -508,6 +517,37 @@ proc measure(a: SctpAssociation, ms: int64) =
 proc packetBytes(item: Outgoing): int {.inline.} =
   item.packet.len - Common
 
+proc transition(a: SctpAssociation, item: var Outgoing, state: TxState) {.inline.} =
+  if item.state == state: return
+  case item.state
+  of txFlying:
+    a.flight -= item.packetBytes
+    a.inFlightBytes -= item.size
+  of txRetry: dec a.retryPending
+  else: discard
+  item.state = state
+  case state
+  of txFlying:
+    a.flight += item.packetBytes
+    a.inFlightBytes += item.size
+  of txRetry: inc a.retryPending
+  else: discard
+
+proc queueRetry(a: SctpAssociation, index: int) =
+  if a.outgoing[index].state != txFlying: return
+  if a.retryPending == 0 or index < a.retryHead: a.retryHead = index
+  a.transition(a.outgoing[index], txRetry)
+
+proc advanceRetryHead(a: SctpAssociation) =
+  if a.retryPending == 0:
+    a.fastAllowance = false
+    return
+  while a.outgoing[a.retryHead].state != txRetry: inc a.retryHead
+
+proc canRetry(a: SctpAssociation): bool {.inline.} =
+  a.retryPending > 0 and (a.fastAllowance or
+    (a.flight < a.cwnd and a.outgoing[a.retryHead].size <= a.peerWindow - a.inFlightBytes))
+
 proc markLost(a: SctpAssociation) =
   a.threshold = max(a.cwnd div 2, 4 * (SctpMtu - Common))
   a.cwnd = a.threshold
@@ -516,7 +556,7 @@ proc markLost(a: SctpAssociation) =
   a.recoveryEnd = a.txAck + uint32(a.sent)
 
 proc canTransmit(a: SctpAssociation): bool {.inline.} =
-  a.sent < a.outgoing.len and a.flight < a.cwnd and
+  a.retryPending == 0 and a.sent < a.outgoing.len and a.flight < a.cwnd and
     a.outgoing[a.sent].size <= a.peerWindow - a.inFlightBytes
 
 proc acknowledged(a: SctpAssociation, body: string, now: int64) =
@@ -538,19 +578,17 @@ proc acknowledged(a: SctpAssociation, body: string, now: int64) =
   var sampled = false
   template noteAck(item: untyped) =
     newlyAcked += item.packetBytes
-    if not sampled and not item.retransmitted:
+    if not sampled and not item.retransmitted and item.state != txRetry:
       a.measure(now - item.sentAt)
       sampled = true
   for i in 0..<advance:
-    let item = a.outgoing.popFirst()
+    var item = a.outgoing.popFirst()
     a.buffered -= item.size
-    if not item.sacked:
-      a.flight -= item.packetBytes
-      a.inFlightBytes -= item.size
-    if item.fast: dec a.fastPending
     if not item.acknowledgedOnce: noteAck(item)
+    a.transition(item, txIdle)
   a.txAck = cum
   a.sent -= advance
+  a.retryHead = max(0, a.retryHead - advance)
   if a.recovering and distance(cum, a.recoveryEnd) >= 0: a.recovering = false
 
   # Gap ACKs free flight capacity, but not the retransmission queue. The
@@ -564,31 +602,26 @@ proc acknowledged(a: SctpAssociation, body: string, now: int64) =
       let item = addr a.outgoing[i]
       while index < count and i+1 > int(body.u16(14 + index*4)): inc index
       let gap = index < count and i+1 >= int(body.u16(12 + index*4))
-      if gap == item.sacked: continue
-      item.sacked = gap
+      if gap == (item.state == txSacked): continue
       if gap:
-        a.flight -= item[].packetBytes
-        a.inFlightBytes -= item.size
         if not item.acknowledgedOnce:
           noteAck(item[])
           item.acknowledgedOnce = true
           highestNew = i
-        if item.fast:
-          dec a.fastPending
-          item.fast = false
+        a.transition(item[], txSacked)
       else:
-        a.flight += item[].packetBytes
-        a.inFlightBytes += item.size
+        a.transition(item[], txFlying)
     a.selective = count > 0
   # A duplicate SACK cannot manufacture three independent loss reports.
   for i in 0..<highestNew:
     let item = addr a.outgoing[i]
-    if item.sacked or item.misses >= 3: continue
+    if item.state != txFlying or item.misses >= 3: continue
     inc item.misses
     if item.misses == 3:
-      item.fast = true
-      inc a.fastPending
-      if not a.recovering: a.markLost()
+      a.queueRetry(i)
+      if not a.recovering:
+        a.markLost()
+        a.fastAllowance = true # One fast retransmission may exceed cwnd.
 
   if not a.probing and not a.recovering and newlyAcked > 0 and before >= a.cwnd:
     if a.cwnd <= a.threshold:
@@ -613,9 +646,8 @@ proc acknowledged(a: SctpAssociation, body: string, now: int64) =
     if a.peerWindow >= a.outgoing[0].size:
       # Promptly retry a rejected probe, without penalizing cwnd.
       a.probing = false
-      if not a.outgoing[0].fast:
-        a.outgoing[0].fast = true
-        inc a.fastPending
+      a.queueRetry(0)
+  a.advanceRetryHead()
   if a.canTransmit: a.probeAt = 0
 
 
@@ -772,11 +804,23 @@ proc dueControl(a: SctpAssociation, now: int64) =
   a.controlTime = now + a.controlRto
   a.controlRto = min(a.controlRto * 2, MaxRto)
 
+proc sendRetry(a: SctpAssociation, now: int64, packets: var seq[string]) =
+  let item = addr a.outgoing[a.retryHead]
+  if a.retryHead == 0: a.timer = now + a.rto
+  a.fastAllowance = false
+  item.retransmitted = true
+  a.transition(item[], txFlying)
+  packets.add(item.packet)
+  a.advanceRetryHead()
+
 proc retransmit(a: SctpAssociation, now: int64, packets: var seq[string]) =
-  # One T3 timer for the DTLS path. A single timeout retransmits only
-  # the oldest missing DATA chunk and backs off before the next retry.
+  # RFC 9260 §6.3.3. One T3 timer per DTLS path. Resend one packet now,
+  # then drain the rest in TSN order as ACKs reopen the congestion window.
   if a.sent == 0: return
   if now >= a.timer:
+    if a.flight == 0 and a.retryPending > 0 and
+        a.peerWindow < a.outgoing[a.retryHead].size:
+      a.probing = true
     if not (a.probing and a.probeAnswered):
       inc a.retries
       if a.retries > DataRetries:
@@ -789,23 +833,11 @@ proc retransmit(a: SctpAssociation, now: int64, packets: var seq[string]) =
       a.recovering = false
     a.rto = min(MaxRto, a.rto * 2)
     a.timer = now + a.rto
-    let item = addr a.outgoing[0]
-    item.retransmitted = true
-    if item.fast:
-      item.fast = false
-      dec a.fastPending
-    packets.add(item.packet)
+    for i in 0..<a.sent: a.queueRetry(i)
+    if a.retryPending > 0: a.sendRetry(now, packets)
     return
-  if a.fastPending == 0: return
-  for i in 0..<a.sent:
-    let item = addr a.outgoing[i]
-    if not item.fast: continue
-    item.fast = false
-    dec a.fastPending
-    item.retransmitted = true
-    if i == 0: a.timer = now + a.rto
-    packets.add(item.packet)
-    if packets.len >= MaxBurst or a.fastPending == 0: break
+  while packets.len < MaxBurst and a.canRetry:
+    a.sendRetry(now, packets)
 
 proc transmit(a: SctpAssociation, now: int64): seq[string] =
   a.retransmit(now, result)
@@ -824,8 +856,7 @@ proc transmit(a: SctpAssociation, now: int64): seq[string] =
     if a.sent == 0: a.timer = now + a.rto
     item.sentAt = now
     result.add(item.packet)
-    a.flight += item[].packetBytes
-    a.inFlightBytes += item.size
+    a.transition(item[], txFlying)
     inc a.sent
 
 proc step*(a: SctpAssociation, nowMs: int64): seq[string] =
@@ -852,7 +883,7 @@ proc nextTimeoutMs*(a: SctpAssociation, nowMs: int64): int =
   if a.phase == initiating and a.handshake.len == 0: return 0
   if a.handshake.len > 0: return int(max(0'i64, a.controlTime - nowMs))
   if a.phase in {draining, peerShuttingDown} and a.outgoing.len == 0: return 0
-  if a.canTransmit or a.fastPending > 0: return 0
+  if a.canTransmit or a.canRetry: return 0
   if a.sent > 0:
     return int(max(0'i64, a.timer - nowMs))
   if a.outgoing.len > 0: return int(max(0'i64, a.probeAt - nowMs))

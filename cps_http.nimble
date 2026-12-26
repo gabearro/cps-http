@@ -1,4 +1,4 @@
-version = "2.1.0"
+version = "2.1.1"
 author = "Gabriel Arrouye"
 description = "HTTP/1.1, HTTP/2 and HTTP/3 clients and servers for the CPS Nim runtime."
 license = "MIT"

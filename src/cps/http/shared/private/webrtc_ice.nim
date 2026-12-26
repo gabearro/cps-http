@@ -2,6 +2,8 @@
 ## candidate discovery, authenticated checks and DTLS on the very same
 ## socket so a NAT never sees a different mapping at the handoff.
 import std/[algorithm, base64, monotimes, nativesockets, net, strutils, sysrand, uri]
+when defined(posix):
+  from std/posix import SO_RCVBUF
 import cps/[runtime, eventloop]
 import cps/io/[udp, dns, nat]
 import ./webrtc_stun
@@ -465,6 +467,16 @@ proc openLocal(a: IceAgent, ip: string) =
   let family = if ':' in ip: AF_INET6 else: AF_INET
   let sock = newUdpSocket(family)
   try:
+    # ICE hands this socket to DTLS. A fast peer can fill it with a single
+    # 256 KiB data-channel write plus the kernel's per-datagram overhead.
+    # Keep larger defaults and tolerate platforms with a smaller limit.
+    when defined(posix) and declared(setBufferSizes):
+      const receiveTarget = 1024 * 1024
+      try:
+        if sock.fd.getSockOptInt(SOL_SOCKET, SO_RCVBUF) < receiveTarget:
+          sock.setBufferSizes(receiveBytes = receiveTarget)
+      except OSError:
+        discard
     sock.bindAddr(ip, 0)
     let local = IceSocket(udp: sock, ip: ip, port: sock.localPort(),
                           preference: if family == AF_INET6: 65535'u32 else: 65534'u32)

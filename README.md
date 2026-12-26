@@ -37,7 +37,7 @@ WebTransport, and connection state.
 ## Install
 
 ```sh
-nimble install https://github.com/gabearro/cps-http@2.1.0
+nimble install https://github.com/gabearro/cps-http@2.1.1
 ```
 
 ## HTTPS client

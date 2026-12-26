@@ -4,6 +4,8 @@ CPS exposes one reliable, ordered WebRTC data channel as an `AsyncStream`. Use t
 
 The Nim transport handles UDP ICE checks, SCTP and DCEP. It uses OpenSSL 3 for DTLS 1.2 and generates a new certificate for each peer. The data channel carries binary payloads. Audio, video, TURN relaying, trickle ICE and renegotiation are outside this implementation. See [RFC 8831](https://www.rfc-editor.org/rfc/rfc8831.html) for the data channel protocol.
 
+When a burst of UDP packets is lost, the SCTP sender retries the oldest missing packet on timeout. It then uses acknowledgements to send the remaining missing packets in order as the congestion window opens. Late acknowledgements cancel pending retries. This follows the timeout recovery procedure in [RFC 9260 section 6.3.3](https://www.rfc-editor.org/rfc/rfc9260.html#section-6.3.3).
+
 ## Choose a signaling channel
 
 Use `newWebRtcClient` and `acceptWebRtcOffer` when you already have a way to exchange SDP, such as a WebTorrent tracker. For a CPS HTTP endpoint, use `connectWebRtc` and `answerWebRtcRequest`. Both approaches gather a complete description before sending it.
