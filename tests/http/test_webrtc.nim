@@ -108,6 +108,7 @@ proc connectPair(host = Host): tuple[left, right: WebRtcStream] =
   let left = newWebRtcStream(true, bindIp = host, label = "binary", timeoutMs = Timeout)
   let right = newWebRtcStream(false, bindIp = host, timeoutMs = Timeout)
   try:
+    doAssert left.roundTripMs() == 0.0 and right.roundTripMs() == 0.0
     let offer = runCps(left.localDescription())
     doAssert "a=setup:actpass" in offer and "a=end-of-candidates" in offer
     doAssert parseWebRtcSdp(offer).icePaceMs == 10
@@ -141,7 +142,15 @@ proc readAll(stream: AsyncStream, n: int, readSize = 32768): string =
 when defined(testWebRtcMt):
   let reactor = initMtRuntime(numWorkers = 2, numBlockingThreads = 1)
 
+proc waitForSample(s: WebRtcStream) =
+  # SCTP acknowledgements may arrive after the corresponding read completes.
+  for _ in 0..<200:
+    if s.roundTripMs() > 0.0: return
+    check(cpsSleep(10))
+  doAssert s.roundTripMs() > 0.0
+
 block bidirectional:
+  doAssert WebRtcStream(nil).roundTripMs() == 0.0
   let (left, right) = connectPair()
   let cancelled = left.read(4)
   doAssert not cancelled.finished
@@ -153,12 +162,16 @@ block bidirectional:
   doAssert left.readAll(2, 1) == "\xff\xfe"
   check(left.write("ready"))
   doAssert right.readAll(5, 2) == "ready"
+  left.waitForSample()
+  right.waitForSample()
   let eof = right.read(1)
   left.close()
+  doAssert left.roundTripMs() == 0.0
   left.close()
   doAssert runCps(eof.withTimeout(Timeout)).len == 0
+  doAssert right.roundTripMs() == 0.0
   right.close()
-  echo "PASS: ICE, pinned DTLS, SCTP, DCEP, binary I/O, cancelled read and EOF"
+  echo "PASS: ICE, pinned DTLS, SCTP RTT, DCEP, binary I/O, cancelled read and EOF"
 
 block backpressure:
   let (left, right) = connectPair()
@@ -183,6 +196,7 @@ block finalWrite:
   let final = repeat("final frame", 8192)
   check(left.write(final))
   left.close()
+  doAssert left.roundTripMs() == 0.0
   doAssert right.readAll(final.len) == final
   doAssert runCps(right.read(1).withTimeout(Timeout)) == ""
   right.close()
@@ -291,9 +305,13 @@ when defined(testWebRtcMt):
       doAssert runCps(rejected.withTimeout(2000))
       check(left.write("ok"))
       doAssert right.readAll(2) == "ok"
+      left.waitForSample()
+      let sample = spawnBlocking(proc(): float {.gcsafe.} = left.roundTripMs())
+      doAssert runCps(sample.withTimeout(2000)) > 0.0
     finally:
       left.abort()
       right.abort()
+      doAssert left.roundTripMs() == 0.0 and right.roundTripMs() == 0.0
   checkWorkerDuplicate()
   echo "PASS: rejecting a duplicate answer from a worker preserves the channel"
 

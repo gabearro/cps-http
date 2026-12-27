@@ -24,6 +24,7 @@ const
   MaxReadMessages = 512
   DtlsTickMs = 50
   CloseGraceMs = 2000
+  ClosedRtt = -1.0
 
 type
   WebRtcPhase = enum
@@ -48,6 +49,7 @@ type
     ice: IceAgent
     dtls: WebRtcDtls
     sctp: SctpAssociation
+    rttSnapshot: Atomic[float]
     localSdp, failure: string
     remote: WebRtcDescription
     candidates, earlyPackets: seq[string]
@@ -62,6 +64,12 @@ type
     writePos: int
 
 proc nowMs(): int64 {.inline.} = getMonoTime().ticks div 1_000_000
+
+proc roundTripMs*(s: WebRtcStream): float {.inline.} =
+  ## Last smoothed SCTP DATA acknowledgement delay in milliseconds.
+  ## Safe to read outside the reactor. Zero before a sample or after close.
+  if s == nil: return 0.0
+  max(0.0, s.rttSnapshot.load(moRelaxed))
 
 proc onReactor(s: WebRtcStream, cb: sink proc() {.closure.}) =
   # All transport transitions, UDP I/O and timer mutations share one owner.
@@ -121,6 +129,7 @@ proc endSession(s: WebRtcStream, failure = "") =
   if s.phase == ended: return
   let wasOpen = s.phase in {streaming, draining}
   s.phase = ended
+  s.rttSnapshot.store(ClosedRtt, moRelaxed)
   # A worker validating SDP may still be using the filter. In that case the
   # validator arranges its release after the last callback returns.
   if s.descriptionState.exchange(closedSdp) != validatingSdp:
@@ -333,6 +342,12 @@ proc pump(s: WebRtcStream, data: string, timerExpired: bool) =
   s.arm(s.sctp.nextTimeoutMs(now))
   # User callbacks can synchronously close or start a new operation.
   if s.phase == streaming:
+    # Only the reactor reads the association. A concurrent close/abort can
+    # clear this snapshot before its cleanup reaches the reactor.
+    let measured = s.sctp.roundTripMs()
+    var previous = s.rttSnapshot.load(moRelaxed)
+    if previous != ClosedRtt and previous != measured:
+      discard s.rttSnapshot.compareExchange(previous, measured, moRelaxed, moRelaxed)
     if s.openWaiter != nil:
       let pending = move(s.openWaiter)
       pending.complete()
@@ -511,6 +526,7 @@ proc rtcWrite(base: AsyncStream, data: string): CpsVoidFuture =
 
 proc rtcClose(base: AsyncStream) =
   let s = WebRtcStream(base)
+  s.rttSnapshot.store(ClosedRtt, moRelaxed)
   s.onReactor(proc() =
     if s.phase == ended:
       s.incoming.clear()
@@ -536,6 +552,7 @@ proc abort*(s: WebRtcStream) =
   ## Release immediately, including when a previous close is draining
   ## accepted writes. Drop outstanding SCTP data and fail pending operations.
   if s == nil: return
+  s.rttSnapshot.store(ClosedRtt, moRelaxed)
   s.closed = true
   s.onReactor(proc() =
     s.endSession("WebRTC stream aborted")

@@ -223,7 +223,8 @@
     <div id="close-procs-all">
   <div id="close,Http3ClientTransport,bool">
   <dt><pre><span class="Keyword">proc</span> <a href="#close%2CHttp3ClientTransport%2Cbool"><span class="Identifier">close</span></a><span class="Other">(</span><span class="Identifier">transport</span><span class="Other">:</span> <a href="http3.html#Http3ClientTransport"><span class="Identifier">Http3ClientTransport</span></a><span class="Other">;</span> <span class="Identifier">closeSocket</span><span class="Other">:</span> <span class="Identifier">bool</span> <span class="Other">=</span> <span class="Identifier">true</span><span class="Other">)</span> {.
-    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">IOSelectorsException</span><span class="Other">,</span> <span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">Exception</span><span class="Other">,</span> <span class="Identifier">IOSelectorsException</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">,</span> <span class="Identifier">TimeEffect</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
     
     Close http3 and release its owned resources.
@@ -369,7 +370,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-26 06:31:23 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-27 04:25:32 UTC</small>
       </div>
     </div>
   </div>

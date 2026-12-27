@@ -12,6 +12,8 @@ The ICE agent waits up to 2.5 seconds for STUN responses. Once it has a public m
 
 On a sustained stream the receiver can acknowledge two consecutive full packets together, waiting at most 4 ms for the second. It responds immediately during startup, on gaps and at message boundaries. The sender adjusts its queue to keep up with the congestion window. The congestion window and peer's advertised window still limit transmission.
 
+Use `stream.roundTripMs()` to read the smoothed round-trip time in milliseconds from SCTP data acknowledgements. A worker can read this value without scheduling a callback on the reactor. Zero means the stream has no sample yet or has closed. A receive-only stream may have no sample.
+
 To benchmark a data channel, run the loopback test with a one-way delay in milliseconds and a size in MiB.
 
 ```sh

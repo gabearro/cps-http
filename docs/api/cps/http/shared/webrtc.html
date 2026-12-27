@@ -88,6 +88,10 @@
                 candidateFilter: WebRtcCandidateFilter = nil; timeoutMs = 60000): WebRtcStream</a></li>
 
 </ul>
+<ul class="simple nested-toc-section">roundTripMs
+  <li><a class="reference" href="#roundTripMs%2CWebRtcStream" title="roundTripMs(s: WebRtcStream): float">roundTripMs(s: WebRtcStream): float</a></li>
+
+</ul>
 <ul class="simple nested-toc-section">setRemoteDescription
   <li><a class="reference" href="#setRemoteDescription%2CWebRtcStream%2Cstring" title="setRemoteDescription(s: WebRtcStream; sdp: string)">setRemoteDescription(s: WebRtcStream; sdp: string)</a></li>
 
@@ -183,11 +187,23 @@
 </div>
 
 </div>
+<div id="roundTripMs-procs-all">
+  <div id="roundTripMs,WebRtcStream">
+  <dt><pre><span class="Keyword">proc</span> <a href="#roundTripMs%2CWebRtcStream"><span class="Identifier">roundTripMs</span></a><span class="Other">(</span><span class="Identifier">s</span><span class="Other">:</span> <a href="webrtc.html#WebRtcStream"><span class="Identifier">WebRtcStream</span></a><span class="Other">)</span><span class="Other">:</span> <span class="Identifier">float</span> {.<span class="Identifier">inline</span><span class="Other">,</span> <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dd>
+
+    Last smoothed SCTP DATA acknowledgement delay in milliseconds. Safe to read outside the reactor. Zero before a sample or after close.
+
+  </dd>
+</div>
+
+</div>
 <div id="setRemoteDescription-procs-all">
   <div id="setRemoteDescription,WebRtcStream,string">
-  <dt><pre><span class="Keyword">proc</span> <a href="#setRemoteDescription%2CWebRtcStream%2Cstring"><span class="Identifier">setRemoteDescription</span></a><span class="Other">(</span><span class="Identifier">s</span><span class="Other">:</span> <a href="webrtc.html#WebRtcStream"><span class="Identifier">WebRtcStream</span></a><span class="Other">;</span> <span class="Identifier">sdp</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">)</span> {.
-    <span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">WebRtcError</span><span class="Other">,</span> <span class="Identifier">ValueError</span><span class="Other">,</span> <span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span>
-    <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
+  <dt><pre><span class="Keyword">proc</span> <a href="#setRemoteDescription%2CWebRtcStream%2Cstring"><span class="Identifier">setRemoteDescription</span></a><span class="Other">(</span><span class="Identifier">s</span><span class="Other">:</span> <a href="webrtc.html#WebRtcStream"><span class="Identifier">WebRtcStream</span></a><span class="Other">;</span> <span class="Identifier">sdp</span><span class="Other">:</span> <span class="Identifier">string</span><span class="Other">)</span> {.<span><span class="Other pragmadots">...</span></span><span class="pragmawrap"><span class="Identifier">raises</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">Exception</span><span class="Other">,</span>
+    <span class="Identifier">IOSelectorsException</span><span class="Other">,</span> <span class="Identifier">WebRtcError</span><span class="Other">,</span> <span class="Identifier">WebRtcError</span><span class="Other">,</span> <span class="Identifier">ValueError</span><span class="Other">,</span> <span class="Identifier">Exception</span><span class="Other">]</span><span class="Other">,</span>
+    <span class="Identifier">tags</span><span class="Other">:</span> <span class="Other">[</span><span class="Identifier">TimeEffect</span><span class="Other">,</span> <span class="Identifier">RootEffect</span><span class="Other">]</span><span class="Other">,</span> <span class="Identifier">forbids</span><span class="Other">:</span> <span class="Other">[</span><span class="Other">]</span></span>.}</pre></dt>
   <dd>
 
     Set the remote offer or answer once. Validate its data channel, fingerprint, ICE credentials and destinations before starting checks.
@@ -224,7 +240,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-26 06:32:28 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-27 04:26:36 UTC</small>
       </div>
     </div>
   </div>

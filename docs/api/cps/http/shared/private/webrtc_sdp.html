@@ -63,6 +63,7 @@
   ufrag*, password*, fingerprint*, setup*, mid*: string
   candidates*: seq[string]
   sctpPort*: uint16
+  icePaceMs*: int64
   maxMessage*: int
   bundled*, legacy*: bool">WebRtcDescription</a></li>
 <li><a class="reference" href="#WebRtcError" title="WebRtcError = object of AsyncIoError">WebRtcError</a></li>
@@ -136,6 +137,7 @@
   <span class="Identifier">ufrag</span><span class="Operator">*</span><span class="Other">,</span> <span class="Identifier">password</span><span class="Operator">*</span><span class="Other">,</span> <span class="Identifier">fingerprint</span><span class="Operator">*</span><span class="Other">,</span> <span class="Identifier">setup</span><span class="Operator">*</span><span class="Other">,</span> <span class="Identifier">mid</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">string</span>
   <span class="Identifier">candidates</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">seq</span><span class="Other">[</span><span class="Identifier">string</span><span class="Other">]</span>
   <span class="Identifier">sctpPort</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">uint16</span>
+  <span class="Identifier">icePaceMs</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">int64</span>
   <span class="Identifier">maxMessage</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">int</span>
   <span class="Identifier">bundled</span><span class="Operator">*</span><span class="Other">,</span> <span class="Identifier">legacy</span><span class="Operator">*</span><span class="Other">:</span> <span class="Identifier">bool</span></pre></dt>
   <dd>
@@ -238,7 +240,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-26 06:32:23 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-27 04:26:32 UTC</small>
       </div>
     </div>
   </div>

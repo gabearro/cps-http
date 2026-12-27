@@ -477,8 +477,8 @@
 <dt><a name="connect" href="#connect"><span>connect:</span></a></dt><dd><ul class="simple">
 <li><a class="reference external"
           data-doc-search-tag="webrtc_ice: proc connect(a: IceAgent; remoteUfrag, remotePassword: string;
-        remoteCandidates: seq[string]): CpsVoidFuture" href="cps/http/shared/private/webrtc_ice.html#connect%2CIceAgent%2Cstring%2Cstring%2Cseq%5Bstring%5D">webrtc_ice: proc connect(a: IceAgent; remoteUfrag, remotePassword: string;
-        remoteCandidates: seq[string]): CpsVoidFuture</a></li>
+        remoteCandidates: seq[string]; remotePaceMs = DefaultIcePaceMs): CpsVoidFuture" href="cps/http/shared/private/webrtc_ice.html#connect%2CIceAgent%2Cstring%2Cstring%2Cseq%5Bstring%5D">webrtc_ice: proc connect(a: IceAgent; remoteUfrag, remotePassword: string;
+        remoteCandidates: seq[string]; remotePaceMs = DefaultIcePaceMs): CpsVoidFuture</a></li>
           </ul></dd>
 <dt><a name="connected" href="#connected"><span>connected:</span></a></dt><dd><ul class="simple">
 <li><a class="reference external"
@@ -723,6 +723,10 @@
 <dt><a name="DefaultHttp3UniStreamBufferBytes" href="#DefaultHttp3UniStreamBufferBytes"><span>DefaultHttp3UniStreamBufferBytes:</span></a></dt><dd><ul class="simple">
 <li><a class="reference external"
           data-doc-search-tag="http3_connection: const DefaultHttp3UniStreamBufferBytes" href="cps/http/shared/http3_connection.html#DefaultHttp3UniStreamBufferBytes">http3_connection: const DefaultHttp3UniStreamBufferBytes</a></li>
+          </ul></dd>
+<dt><a name="DefaultIcePaceMs" href="#DefaultIcePaceMs"><span>DefaultIcePaceMs:</span></a></dt><dd><ul class="simple">
+<li><a class="reference external"
+          data-doc-search-tag="webrtc_ice: const DefaultIcePaceMs" href="cps/http/shared/private/webrtc_ice.html#DefaultIcePaceMs">webrtc_ice: const DefaultIcePaceMs</a></li>
           </ul></dd>
 <dt><a name="DefaultMasqueCapsuleBufferBytes" href="#DefaultMasqueCapsuleBufferBytes"><span>DefaultMasqueCapsuleBufferBytes:</span></a></dt><dd><ul class="simple">
 <li><a class="reference external"
@@ -2608,6 +2612,10 @@
      headers: seq[(string, string)] = @[]): CpsFuture[HttpResponseBuilder]" href="cps/http/server/testclient.html#post%2CTestClient%2Cstring%2Cstring%2Cseq%5B%5D">testclient: proc post(client: TestClient; path: string; body: string = &quot;&quot;;
      headers: seq[(string, string)] = @[]): CpsFuture[HttpResponseBuilder]</a></li>
           </ul></dd>
+<dt><a name="PreferredIcePaceMs" href="#PreferredIcePaceMs"><span>PreferredIcePaceMs:</span></a></dt><dd><ul class="simple">
+<li><a class="reference external"
+          data-doc-search-tag="webrtc_ice: const PreferredIcePaceMs" href="cps/http/shared/private/webrtc_ice.html#PreferredIcePaceMs">webrtc_ice: const PreferredIcePaceMs</a></li>
+          </ul></dd>
 <dt><a name="PrefixedStream" href="#PrefixedStream"><span>PrefixedStream:</span></a></dt><dd><ul class="simple">
 <li><a class="reference external"
           data-doc-search-tag="compression: type PrefixedStream" href="cps/http/shared/compression.html#PrefixedStream">compression: type PrefixedStream</a></li>
@@ -3031,6 +3039,8 @@
 <dt><a name="roundTripMs" href="#roundTripMs"><span>roundTripMs:</span></a></dt><dd><ul class="simple">
 <li><a class="reference external"
           data-doc-search-tag="webrtc_sctp: proc roundTripMs(a: SctpAssociation): float" href="cps/http/shared/private/webrtc_sctp.html#roundTripMs%2CSctpAssociation">webrtc_sctp: proc roundTripMs(a: SctpAssociation): float</a></li>
+          <li><a class="reference external"
+          data-doc-search-tag="webrtc: proc roundTripMs(s: WebRtcStream): float" href="cps/http/shared/webrtc.html#roundTripMs%2CWebRtcStream">webrtc: proc roundTripMs(s: WebRtcStream): float</a></li>
           </ul></dd>
 <dt><a name="RouteEntry" href="#RouteEntry"><span>RouteEntry:</span></a></dt><dd><ul class="simple">
 <li><a class="reference external"
@@ -3199,6 +3209,10 @@
 <dt><a name="sendPong" href="#sendPong"><span>sendPong:</span></a></dt><dd><ul class="simple">
 <li><a class="reference external"
           data-doc-search-tag="ws: proc sendPong(ws: WebSocket; payload: string = &quot;&quot;): CpsVoidFuture" href="cps/http/shared/ws.html#sendPong%2CWebSocket%2Cstring">ws: proc sendPong(ws: WebSocket; payload: string = &quot;&quot;): CpsVoidFuture</a></li>
+          </ul></dd>
+<dt><a name="sendQueueTarget" href="#sendQueueTarget"><span>sendQueueTarget:</span></a></dt><dd><ul class="simple">
+<li><a class="reference external"
+          data-doc-search-tag="webrtc_sctp: proc sendQueueTarget(a: SctpAssociation): int" href="cps/http/shared/private/webrtc_sctp.html#sendQueueTarget%2CSctpAssociation">webrtc_sctp: proc sendQueueTarget(a: SctpAssociation): int</a></li>
           </ul></dd>
 <dt><a name="sendRequest" href="#sendRequest"><span>sendRequest:</span></a></dt><dd><ul class="simple">
 <li><a class="reference external"
@@ -3814,7 +3828,7 @@
       <div class="twelve-columns footer">
         <span class="nim-sprite"></span>
         <br>
-        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-26 06:32:43 UTC</small>
+        <small style="color: var(--hint);">Made with Nim. Generated: 2026-12-27 04:26:48 UTC</small>
       </div>
     </div>
   </div>
