@@ -7,8 +7,8 @@ skipDirs = @["tests", "examples", "benchmarks", ".github"]
 
 requires "nim >= 2.0.0"
 requires "https://github.com/gabearro/cps-runtime == 2.1.6"
-requires "https://github.com/gabearro/cps-tls == 2.1.5"
-requires "https://github.com/gabearro/cps-quic == 2.1.5"
+requires "https://github.com/gabearro/cps-tls == 2.1.6"
+requires "https://github.com/gabearro/cps-quic == 2.1.6"
 requires "checksums >= 0.2.2"
 requires "zippy >= 0.10.0"
 
