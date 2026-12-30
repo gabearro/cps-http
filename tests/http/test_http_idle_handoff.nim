@@ -14,7 +14,7 @@ when defined(linux) or defined(macosx):
   var held {.threadvar.}: CpsVoidFuture
   var slowStream {.threadvar.}: TcpStream
   var ports: array[2, Atomic[int]]
-  var paused, resumeOwner, entered, released, detached: Atomic[bool]
+  var paused, resumeOwner, entered, released, detached, peerReady: Atomic[bool]
   var stopped: Atomic[int]
 
   template until(condition: untyped) =
@@ -111,9 +111,24 @@ when defined(linux) or defined(macosx):
   setCurrentRuntime(rt)
   rt.startMtIoShards(setup)
   until ports[0].load(moAcquire) > 0 and ports[1].load(moAcquire) > 0
+  # Delay the first peer probe until the deliberate interruption. The
+  # setup phase itself may run under a heavily loaded or sanitized build.
+  doAssert rt.pinnedCallbackDispatcher(1, proc() =
+    peerReady.store(true, moRelease)
+    until paused.load(moAcquire))
+  until peerReady.load(moAcquire)
   let client = openClient()
   client.send(request("/item/first", "a"))
   client.check(0, "a", "value-first")
+  let partial = openClient()
+  partial.send(request("/item/before", "before"))
+  partial.check(0, "before", "value-before")
+  partial.send("POST /echo HTTP/1.1\r\nHost: local\r\nX-Tag: partial\r\n" &
+    "Content-Length: 9\r\nExpect: 100-continue\r\n\r\npart-")
+  # The interim reply proves this connection left its previous idle
+  # wait and entered parsing on the original worker.
+  doAssert partial.recvLine(5000) == "HTTP/1.1 100 Continue"
+  doAssert partial.recvLine(5000) == "\r\n"
   let slow = openClient(slow = true)
   slow.send(request("/large", "slow"))
   # Read just the first byte as a barrier. The rest of the response
@@ -133,6 +148,7 @@ when defined(linux) or defined(macosx):
 
   # A second queued message cannot make the in-flight handler transferable.
   waiting.send(request("/item/queued", "c"))
+  partial.send("body" & request("/item/complete", "complete"))
   slow.send(request("/item/after", "after"))
   let payload = "alpha\x00omega"
   client.send(request("/echo", "d", payload) & request("/item/next", "e"))
@@ -149,6 +165,9 @@ when defined(linux) or defined(macosx):
   waiting.check(0, "b", "resumed")
   waiting.check(0, "c", "value-queued")
   waiting.close()
+  partial.check(0, "partial", "part-body")
+  partial.check(0, "complete", "value-complete")
+  partial.close()
   slow.check(0, "slow", largeBody(), first)
   slow.check(0, "after", "value-after")
   slow.close()
@@ -160,6 +179,6 @@ when defined(linux) or defined(macosx):
   doAssert rt.pinnedCallbackDispatcher(1, proc() = discard finish())
   until stopped.load(moAcquire) == 2
   rt.shutdownMtRuntime()
-  echo "PASS: active handler and slow write stay pinned, peer serves idle socket across suspension and shutdown"
+  echo "PASS: partial input, active handler and slow write stay pinned, peer serves idle socket across suspension and shutdown"
 else:
   echo "SKIP: POSIX handoff required"

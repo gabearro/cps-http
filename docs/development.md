@@ -185,12 +185,12 @@ per-connection authentication or any handler relying on the same worker
 across requests. A timer probes for stalled workers, which adds overhead.
 Measure throughput and latency before enabling it in production.
 
-The [handoff test](../tests/http/test_http_idle_handoff.nim) keeps a
-handler suspended and a large write pending behind a slow reader. While
-the owner is blocked a peer must serve a binary POST and a pipelined GET
-on a third connection. The test checks the full response and the next
-request on the slow connection. It stops the original server before
-issuing a final request on the transferred socket.
+The [handoff test](../tests/http/test_http_idle_handoff.nim) pauses a
+worker with a partially received POST, a suspended handler and a large
+write pending behind a slow reader. A peer must serve a binary POST and
+a pipelined GET on a fourth connection. The test checks the full body
+and response order on each connection. It stops the original server
+before issuing a final request on the transferred socket.
 
 ## Invariants
 
