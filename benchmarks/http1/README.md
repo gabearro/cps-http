@@ -1,5 +1,11 @@
 # HTTP/1.1 measurements
 
+[HTTP 2.1.8 on two hosts](release-2.1.8.md) covers the current adapter
+with a live HTTP date, all 288 measured windows and paired comparisons
+with 2.1.7. The earlier series below uses shorter responses.
+
+## Earlier adapter
+
 The [measurements](measurements.csv) cover the CPS HTTP router serving
 `GET /` and `POST /user`. Both routes return an empty 200 response.
 The POST has an empty body and a `text/plain` content type. These requests

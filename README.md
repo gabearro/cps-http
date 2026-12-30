@@ -25,6 +25,12 @@ separate CPUs in the same Linux VM on Apple Silicon. This adapter sent
 See the [test setup, two-host results and per-run data](benchmarks/http1/)
 for network latency, CPU cost and the slowest requests.
 
+With [CPS HTTP 2.1.8 on two Linux VMs](benchmarks/http1/release-2.1.8.md)
+and 512 connections, the current adapter served **75,217 GETs/s**
+and **69,451 POSTs/s**. The corresponding p99 latencies were
+38.30 ms and 38.62 ms. These medians cover 12 runs and include network
+transit and a current `Date` header in each 75-byte response.
+
 ## Features
 
 ### Client
