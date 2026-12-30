@@ -5,6 +5,26 @@ the protocol machinery used by both sides. HTTP/1.1, HTTP/2, and HTTP/3 live in
 this repository because they share header handling, compression, WebSocket,
 WebTransport, and connection state.
 
+## HTTP/1.1 performance
+
+With four server CPUs and 512 persistent connections, CPS HTTP served
+**1.29 million GETs/s** and **1.27 million POSTs/s** over Linux loopback.
+The [web-frameworks v1 routes](https://github.com/the-benchmarker/web-frameworks/tree/cececc8898ba1e7d353ece057197f854a4c81e73/nim/cps-http)
+returned empty HTTP 200 responses. All **889,415,656** requests in the
+48 measured runs succeeded.
+
+| Connections | GET `/` per second | GET p99 | POST `/user` per second | POST p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 1,284,822 | 107 µs | 1,256,761 | 105 µs |
+| 256 | 1,285,296 | 378 µs | 1,277,618 | 394 µs |
+| 512 | 1,291,628 | 747 µs | 1,270,302 | 799 µs |
+
+Each cell is the median of eight 15-second runs. The client used six
+separate CPUs in the same Linux VM on Apple Silicon. This adapter sent
+38-byte responses before the benchmark added its `Date` requirement.
+See the [test setup, two-host results and per-run data](benchmarks/http1/)
+for network latency, CPU cost and the slowest requests.
+
 ## Features
 
 ### Client
