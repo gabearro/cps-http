@@ -40,6 +40,7 @@ for network latency, CPU cost and the slowest requests.
 ### Server
 
 - HTTP/1.1 and HTTP/2, plus HTTP/3 foundations
+- [Optional idle connection handoff](docs/development.md#optional-idle-connection-handoff) for stateless plain HTTP/1 workers
 - Sinatra-style routing DSL
 - Path parameters, wildcards, optional segments, and sub-routers
 - Middleware, compression, sessions, rate limits, and request timeouts
@@ -57,7 +58,7 @@ for network latency, CPU cost and the slowest requests.
 ## Install
 
 ```sh
-nimble install https://github.com/gabearro/cps-http@2.1.7
+nimble install https://github.com/gabearro/cps-http@2.1.8
 ```
 
 ## HTTPS client

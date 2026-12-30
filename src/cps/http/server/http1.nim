@@ -1766,7 +1766,11 @@ proc sendParseError(x: var Exchange): CpsVoidFuture =
     newResponse(msg.statusCode, view(msg.errBody), @[("Connection", "close")]))
 
 proc readNext(stream: AsyncStream, timeoutMs: int, drive: DriveRead): auto {.inline.} =
-  when CanScopeRead:
+  when CanScopeRead and declared(socket_stream.socketReadableBoundary):
+    # canWait and each successful renewal guarantee an empty reader and a
+    # finished response. Only explicitly enrolled streams can be handed off.
+    socket_stream.socketReadableBoundary(TcpStream(stream), timeoutMs, drive.input)
+  elif CanScopeRead:
     socket_stream.socketReadableScoped(TcpStream(stream), timeoutMs, drive.input)
   elif declared(tcp.driveReadableSignal):
     TcpStream(stream).driveReadableSignal(timeoutMs, drive.input)

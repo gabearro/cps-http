@@ -66,6 +66,9 @@ proc serveAcceptedTls(server: HttpServer, handshake: CpsFuture[tls_server.TlsSer
 
 proc trackAcceptedConnection(server: HttpServer, client: TcpStream,
                              tlsCtx: tls_server.TlsServerContext) =
+  when declared(IdleTcpWorker):
+    if server.idleWorker != nil:
+      discard server.idleWorker.enrollIdleTcp(client)
   # Formatting the peer address allocates. Only proxy trust evaluation needs
   # it; the normal HTTP path keeps accepted connections entirely descriptor-
   # based until request bytes arrive.
@@ -90,6 +93,28 @@ proc trackAcceptedConnection(server: HttpServer, client: TcpStream,
   # The first request can invoke a handler synchronously, before spawn.
   # Don't strand a connection if the handler reentered shutdown.
   if server.shutdownStarted and not accepted.finished: accepted.cancel()
+
+when declared(IdleTcpWorker):
+  proc startIdleHandoff(server: HttpServer) =
+    # One bounded probe per timer. Never run two claims recursively, even
+    # if a synchronously entered handler runs a nested reactor turn.
+    proc pulse() =
+      if not server.running or server.idleWorker == nil: return
+      let room = server.config.maxConnections <= 0 or
+        server.connGroup.activeCount < server.config.maxConnections
+      let client = server.idleWorker.takeIdleTcp(room)
+      if client != nil:
+        try:
+          server.trackAcceptedConnection(client, nil)
+        except CatchableError as err:
+          client.closeImmediately()
+          if server.running:
+            server.running = false
+            if not server.acceptStopSignal.finished: server.acceptStopSignal.fail(err)
+          return
+      if server.running and server.idleWorker != nil:
+        server.idleTimer = getEventLoop().registerTimer(server.idleIntervalMs, pulse)
+    server.idleTimer = getEventLoop().registerTimer(server.idleIntervalMs, pulse)
 
 proc connRefKey(conn: quic_connection.QuicConnection): pointer {.inline.} =
   ## Connection refs are stable for their lifetime and the close callback
@@ -482,6 +507,11 @@ proc start*(server: HttpServer): CpsVoidFuture {.cps.} =
   ## Accept loop: accepts TCP connections and dispatches each to
   ## HTTP/1.1 or HTTP/2 handlers via the server's TaskGroup.
   ## Runs until server.running is set to false.
+  when declared(IdleTcpWorker):
+    # Configuration can change between opting in and starting.
+    if server.idleWorker != nil and (server.config.useTls or server.config.enableHttp3):
+      server.disableIdleHandoff()
+      raise newException(ValueError, "Idle handoff requires plain HTTP/1")
   var tlsCtx: tls_server.TlsServerContext = nil
   var quicEp: quic_endpoint.QuicEndpoint = nil
   let h3Sessions = newH3SessionStore()
@@ -571,9 +601,11 @@ proc start*(server: HttpServer): CpsVoidFuture {.cps.} =
 
   server.running = true
   server.acceptStopSignal = newCpsVoidFuture()
-  for cb in server.onStartCallbacks:
-    cb()
   try:
+    for cb in server.onStartCallbacks:
+      cb()
+    when declared(IdleTcpWorker):
+      if server.idleWorker != nil: server.startIdleHandoff()
     server.listener.acceptEach(proc(client: TcpStream) =
       if not server.running:
         client.closeImmediately()
@@ -595,6 +627,8 @@ proc start*(server: HttpServer): CpsVoidFuture {.cps.} =
     )
     await server.acceptStopSignal
   finally:
+    when declared(IdleTcpWorker):
+      if server.idleWorker != nil: server.disableIdleHandoff()
     if quicEp != nil:
       quicEp.shutdown(closeSocket = true)
     h3Sessions.clearH3SessionStore()

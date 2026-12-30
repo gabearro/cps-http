@@ -165,6 +165,33 @@ can reuse its previous serialized header if the status, representation
 length and protocol version agree. It selects the current response body
 each time, even when two bodies have the same size.
 
+## Optional idle connection handoff
+
+On POSIX, a plain HTTP/1 service can let an equivalent worker start the next
+request if the connection's owner misses a heartbeat. This is disabled by
+default. Create one `newIdleTcpGroup(runtime.ioShardCount)` from
+`cps/io/tcp` before starting at least two workers. On each worker, after
+binding its server and before calling `start()`, call
+`server.enableIdleHandoff(group, shardId)`. Use the same listeners,
+handlers, trust policy and limits throughout a group. Stop or shut down
+every server before tearing down the runtime.
+
+Only an empty HTTP/1 reader between messages can offer a connection.
+Incomplete messages, buffered pipelined input, suspended handlers and
+pending writes stay on their original worker. The new worker builds a
+fresh HTTP handler around the same TCP connection. Do not retain request
+streams or readers after a response. Avoid this option for TLS, upgrades,
+per-connection authentication or any handler relying on the same worker
+across requests. A timer probes for stalled workers, which adds overhead.
+Measure throughput and latency before enabling it in production.
+
+The [handoff test](../tests/http/test_http_idle_handoff.nim) keeps a
+handler suspended and a large write pending behind a slow reader. While
+the owner is blocked a peer must serve a binary POST and a pipelined GET
+on a third connection. The test checks the full response and the next
+request on the slow connection. It stops the original server before
+issuing a final request on the transferred socket.
+
 ## Invariants
 
 - A parser never consumes bytes belonging to the next request or frame.

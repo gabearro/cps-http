@@ -150,6 +150,10 @@ type
     shutdownStarted*: bool
     onStartCallbacks*: seq[proc()]
     onShutdownCallbacks*: seq[proc()]
+    when declared(IdleTcpWorker):
+      idleWorker*: IdleTcpWorker
+      idleTimer*: TimerHandle
+      idleIntervalMs*: int
 
 template initView(dest: var ByteView, size: int, first: untyped) =
   # Every exit initializes both scalar fields. Keep the address expression
@@ -997,9 +1001,31 @@ proc bindAndListen*(server: HttpServer) =
   else:
     server.boundPort = server.config.port
 
+when declared(IdleTcpWorker):
+  proc enableIdleHandoff*(server: HttpServer, group: IdleTcpGroup,
+                          worker: int, intervalMs = 2) =
+    ## Before start, opt in one equivalent plain HTTP/1 listener per worker.
+    ## Parked connections may change worker between requests. All shards
+    ## must use the same service, limits and request semantics. A handler
+    ## must not retain a stream, reader or connection-local state after its
+    ## response. The group is unsuitable for connection-bound authentication.
+    if server.running or server.shutdownStarted or server.idleWorker != nil or
+        server.config.useTls or server.config.enableHttp3 or intervalMs < 1:
+      raise newException(ValueError, "Invalid idle HTTP/1 handoff configuration")
+    server.idleWorker = group.openIdleTcpWorker(worker)
+    server.idleIntervalMs = intervalMs
+
+  proc disableIdleHandoff*(server: HttpServer) =
+    ## Stop accepting handoffs and leave live requests on their own workers.
+    server.idleTimer.cancel()
+    let worker = move(server.idleWorker)
+    if worker != nil: worker.close()
+
 proc stop*(server: HttpServer) =
   ## Stop accepting and wake the server lifecycle task.
   server.running = false
+  when declared(IdleTcpWorker):
+    if server.idleWorker != nil: server.disableIdleHandoff()
   if server.listener != nil and not server.listener.closed:
     server.listener.close()
   if server.acceptStopSignal != nil and not server.acceptStopSignal.finished:

@@ -1,4 +1,4 @@
-version = "2.1.7"
+version = "2.1.8"
 author = "Gabriel Arrouye"
 description = "HTTP/1.1, HTTP/2 and HTTP/3 clients and servers for the CPS Nim runtime."
 license = "MIT"
@@ -6,9 +6,9 @@ srcDir = "src"
 skipDirs = @["tests", "examples", "benchmarks", ".github"]
 
 requires "nim >= 2.0.0"
-requires "https://github.com/gabearro/cps-runtime == 2.1.6"
-requires "https://github.com/gabearro/cps-tls == 2.1.6"
-requires "https://github.com/gabearro/cps-quic == 2.1.6"
+requires "https://github.com/gabearro/cps-runtime == 2.1.7"
+requires "https://github.com/gabearro/cps-tls == 2.1.7"
+requires "https://github.com/gabearro/cps-quic == 2.1.7"
 requires "checksums >= 0.2.2"
 requires "zippy >= 0.10.0"
 
@@ -26,7 +26,7 @@ task testWebRtc, "WebRTC data channels, HTTP signaling and cancellation on loopb
     exec "nim c -r" & flags & " -d:testWebRtcMt tests/http/test_" & suite & ".nim"
 
 const httpSuites = [
-  "compression", "http_dsl", "http_server", "http_shutdown_owner",
+  "compression", "http_dsl", "http_server", "http_shutdown_owner", "http_idle_handoff",
   "http_exchange", "http_exchange_lifetime", "http_exchange_offsets", "http_fixed_reply", "private_reply",
   "layout_plans", "field_capacity", "pool_eviction",
   "qpack_capacity", "h2_adapter_queue", "h2_writer_queue", "h3_datagram_queue", "ws_hardening"
