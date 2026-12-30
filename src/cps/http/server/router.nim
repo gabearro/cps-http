@@ -10,7 +10,9 @@ from cps/transform import nil
 import cps/eventloop
 import cps/io/files
 import ./types
+from ./types {.all.} as replySlots import resetBorrowed
 import ./private/response_fields
+import ./private/http1_framing
 import ../shared/compression
 
 type
@@ -153,8 +155,9 @@ type
   RouteStatus = enum
     rsDone, rsPass, rsWait
 
-  CanonicalSelector = proc(router: Router, req: HttpRequest, step: var RouteStep,
-                           value: var HttpResponseBuilder): RouteStatus {.closure.}
+  CanonicalSelector = proc(router: Router, req: HttpRequest, value: var HttpResponseBuilder,
+                           pending: var CpsFuture[HttpResponseBuilder],
+                           fixed: ptr Http1ReplyPolicy) {.closure.}
 
   Router* = ref object
     ## Compiled routers are shared, immutable dispatch plans. Keeping the plan
@@ -349,8 +352,7 @@ proc rawQueryValue(query: ByteView, key: string): ByteView =
         return ByteView()
     inc pos
 
-proc `[]`*(params: RouteParams, key: string): ByteView =
-  ## Return a borrowed route or query parameter, or an empty view if absent.
+proc lookupParam(params: RouteParams, key: string): ByteView {.noinline.} =
   if params.query.len > 0:
     return rawQueryValue(params.query, key)
   let inlineCount = int(params.count)
@@ -359,6 +361,14 @@ proc `[]`*(params: RouteParams, key: string): ByteView =
   if not params.extra.isNil:
     for entry in params.extra.entries:
       if entry.name == key: return entry.value
+
+proc `[]`*(params: RouteParams, key: string): ByteView {.noinit.} =
+  ## Return a borrowed route or query parameter, or an empty view if absent.
+  # Keep the first capture visible to the caller. A selector with
+  # constant names can often resolve a literal key during compilation.
+  if params.query.len == 0 and params.count > 0 and params.entries[0].name == key:
+    return params.entries[0].value
+  result = lookupParam(params, key)
 
 proc contains*(params: RouteParams, key: string): bool =
   ## Return whether the borrowed parameter collection contains `key`.
@@ -2016,8 +2026,14 @@ proc invokeWrapped(router: Router, req: HttpRequest, index: int, pp, qp: RoutePa
     handleRouteError(router, req, step, output, err)
   settleRoute(router, req, step, output, owner)
 
+proc publishSelected(dest: var HttpResponseBuilder, reply: sink HttpResponseBuilder): bool {.inline.} =
+  # The compiler can fold the acceptance check for a constant result.
+  # Assign normally so the previous slot's header and body owners retire.
+  result = not passesRoute(reply)
+  dest = reply
+
 template invokeSelected(router, req, index, pp, qp, step, dest, owner,
-                        canFinish, action: untyped): RouteStatus =
+                        canFinish, action: untyped, selecting: static[bool] = false): RouteStatus =
   # A closed router can invoke its named action without loading the adapter.
   # The general scan supplies its installed action. Both use the same rules
   # for exceptions, pass, pending responses and middleware.
@@ -2029,13 +2045,15 @@ template invokeSelected(router, req, index, pp, qp, step, dest, owner,
     else:
       try:
         when typeof(action(req, pp, qp)) is HttpResponseBuilder:
-          dest = action(req, pp, qp)
-          if canFinish and not passesRoute(dest): return rsDone
+          if publishSelected(dest, action(req, pp, qp)) and canFinish:
+            when selecting: return
+            else: return rsDone
         elif declared(CpsPoll):
           var reply = action(req, pp, qp)
           if reply.future == nil:
-            dest = move(reply.value)
-            if canFinish and not passesRoute(dest): return rsDone
+            if publishSelected(dest, move(reply.value)) and canFinish:
+              when selecting: return
+              else: return rsDone
           else:
             step.response = move(reply.future)
         else:
@@ -2112,22 +2130,41 @@ proc awaitRoute(router: Router, req: HttpRequest,
   active.response.addCallback(ready)
   output
 
-proc pollRoutes(router: Router, req: HttpRequest,
-                value: var HttpResponseBuilder): CpsFuture[HttpResponseBuilder] =
-  var step: RouteStep
-  if router.canonical != nil:
-    case router.canonical(router, req, step, value)
-    of rsDone:
-      if step.response != nil: result = move(step.response)
-      return
-    of rsWait: return awaitRoute(router, req, move(step))
-    of rsPass: discard  # No match or explicit pass. Continue from step.next.
-  if advanceRoute(router, req, step, value) == rsWait:
-    return awaitRoute(router, req, move(step))
-  move(step.response)
+proc finishRoutes(router: Router, req: HttpRequest, step: var RouteStep,
+                  first: RouteStatus, value: var HttpResponseBuilder,
+                  pending: var CpsFuture[HttpResponseBuilder]) =
+  # A miss, pass, wrapped route, recovered error or pending action uses
+  # exactly the continuation produced while invoking the selected route.
+  var status = first
+  if status == rsPass:
+    # No match or explicit pass. Continue from step.next.
+    status = advanceRoute(router, req, step, value)
+  if status == rsWait:
+    pending = awaitRoute(router, req, move(step))
+  elif step.response != nil:
+    pending = move(step.response)
 
-proc dispatchAdjusted(router: Router, req: HttpRequest,
-                      value: var HttpResponseBuilder): CpsFuture[HttpResponseBuilder] =
+proc pollStored(router: Router, req: HttpRequest, index: int, pp: RouteParams,
+                value: var HttpResponseBuilder, pending: var CpsFuture[HttpResponseBuilder]) {.noinline.} =
+  # A negative index starts the ordinary scan. Otherwise use the installed
+  # adapter for the already matched route, including any current wrappers.
+  var step: RouteStep
+  var status = rsPass
+  if index >= 0:
+    status = invokeSelected(router, req, index, pp, router.emptyParams, step, value,
+                            nil, true, router.routes[index].immediate, true)
+  finishRoutes(router, req, step, status, value, pending)
+
+proc pollRoutes(router: Router, req: HttpRequest, value: var HttpResponseBuilder,
+                pending: var CpsFuture[HttpResponseBuilder]) {.inline.} =
+  assert pending == nil
+  if router.canonical != nil:
+    router.canonical(router, req, value, pending, nil)
+  else:
+    pollStored(router, req, -1, router.emptyParams, value, pending)
+
+proc dispatchAdjusted(router: Router, req: HttpRequest, value: var HttpResponseBuilder,
+                      pending: var CpsFuture[HttpResponseBuilder]) =
   # Keep the mutable request copy off the path for unchanged requests.
   var req = req
   req.appState = router.appState
@@ -2144,14 +2181,19 @@ proc dispatchAdjusted(router: Router, req: HttpRequest,
         if methodVal.len > 0:
           req.setMethod(methodVal.toUpperAscii)
 
-  pollRoutes(router, req, value)
+  pollRoutes(router, req, value, pending)
+
+proc dispatchInto(router: Router, req: HttpRequest, value: var HttpResponseBuilder,
+                  pending: var CpsFuture[HttpResponseBuilder]) {.inline.} =
+  if not router.methodOverrideEnabled and req.appState == router.appState and
+      req.templateRenderer == router.templateRenderer:
+    pollRoutes(router, req, value, pending)
+  else:
+    dispatchAdjusted(router, req, value, pending)
 
 proc dispatchPoll(router: Router, req: HttpRequest,
                   value: var HttpResponseBuilder): CpsFuture[HttpResponseBuilder] {.inline.} =
-  if not router.methodOverrideEnabled and req.appState == router.appState and
-      req.templateRenderer == router.templateRenderer:
-    return pollRoutes(router, req, value)
-  dispatchAdjusted(router, req, value)
+  dispatchInto(router, req, value, result)
 
 proc dispatch*(router: Router, req: HttpRequest): CpsFuture[HttpResponseBuilder] =
   ## Find a matching route and invoke its handler with middleware chain.
@@ -2232,8 +2274,7 @@ proc startHttpHandler*(handler: var ConnectionHandler, req: HttpRequest,
   if handler.router != nil:
     if pending != nil:
       raise newException(ValueError, "Expected an empty handler slot")
-    var response = dispatchPoll(handler.router, req, value)
-    if response != nil: pending = move(response)
+    dispatchInto(handler.router, req, value, pending)
   elif rawProc(handler.entry) == adapterProc:
     inlineRouter = addr handler.router
     try:
@@ -2242,6 +2283,26 @@ proc startHttpHandler*(handler: var ConnectionHandler, req: HttpRequest,
       inlineRouter = nil
   else:
     startHttpHandler(handler.entry, req, value, pending)
+
+proc startParsedHttp1(handler: var ConnectionHandler, req: HttpRequest,
+                       value: var HttpResponseBuilder,
+                       pending: var CpsFuture[HttpResponseBuilder],
+                       fixed: ptr Http1ReplyPolicy = nil) =
+  ## HTTP/1 driver entry. Only the parser supplies these requests.
+  ## Application state and renderers are applied to a dispatch-local
+  ## copy. Middleware and nested public requests may supply their own.
+  assert req.appState == nil and req.templateRenderer == nil
+  let router {.cursor.} = handler.router
+  if router == nil or pending != nil:
+    startHttpHandler(handler, req, value, pending)
+  else:
+    if router.methodOverrideEnabled or router.appState != nil or
+        router.templateRenderer != nil:
+      dispatchAdjusted(router, req, value, pending)
+    elif router.canonical == nil:
+      pollStored(router, req, -1, router.emptyParams, value, pending)
+    else:
+      router.canonical(router, req, value, pending, fixed)
 
 proc pollHttpHandler*(handler: HttpHandler, req: HttpRequest,
                       value: var HttpResponseBuilder): CpsFuture[HttpResponseBuilder] =

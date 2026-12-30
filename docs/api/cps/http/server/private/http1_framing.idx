@@ -1,0 +1,7 @@
+nimTitle	http1_framing	cps/http/server/private/http1_framing.html	module cps/http/server/private/http1_framing		0
+nim	FixedHttp1Reply	cps/http/server/private/http1_framing.html#FixedHttp1Reply	object FixedHttp1Reply		6
+nim	Http1ReplyPolicy	cps/http/server/private/http1_framing.html#Http1ReplyPolicy	object Http1ReplyPolicy		11
+nim	statusProhibitsBody	cps/http/server/private/http1_framing.html#statusProhibitsBody,int	proc statusProhibitsBody(statusCode: int): bool		17
+nim	addStatusLine	cps/http/server/private/http1_framing.html#addStatusLine,string,int	proc addStatusLine(s: var string; code: int)		25
+nim	addPayloadLength	cps/http/server/private/http1_framing.html#addPayloadLength,string,bool,bool,int	proc addPayloadLength(output: var string; noBody, resetContentNoPayload: bool;\n                 representationLen: int)		45
+nim	fixedResponse	cps/http/server/private/http1_framing.html#fixedResponse,int,string	proc fixedResponse(code: int; body: string): tuple[wire: string, headLen: int]		57

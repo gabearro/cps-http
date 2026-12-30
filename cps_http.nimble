@@ -26,7 +26,9 @@ task testWebRtc, "WebRTC data channels, HTTP signaling and cancellation on loopb
     exec "nim c -r" & flags & " -d:testWebRtcMt tests/http/test_" & suite & ".nim"
 
 const httpSuites = [
-  "compression", "http_dsl", "http_server", "http_shutdown_owner", "pool_eviction",
+  "compression", "http_dsl", "http_server", "http_shutdown_owner",
+  "http_exchange", "http_exchange_lifetime", "http_exchange_offsets", "http_fixed_reply", "private_reply",
+  "layout_plans", "field_capacity", "pool_eviction",
   "qpack_capacity", "h2_adapter_queue", "h2_writer_queue", "h3_datagram_queue", "ws_hardening"
 ]
 

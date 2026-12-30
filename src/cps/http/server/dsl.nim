@@ -1050,6 +1050,29 @@ proc emptyFields(): NimNode {.compileTime.} =
   # A route needs no sequence buffer until it sets its first field.
   result = quote do: default(seq[(string, string)])
 
+proc selectorAction(handler, direct, body: NimNode, ctx: RewriteCtx): NimNode {.compileTime.} =
+  if direct == nil: return handler
+  result = direct
+  # Only an entire, unconditional built-in response is an invariant.
+  # Never fold application expressions, explicit fields, pass or hooks.
+  let stmt = if body.kind == nnkStmtList and body.len == 1: body[0] else: body
+  if stmt.kind != nnkReturnStmt or stmt.len != 1: return
+  let call = stmt[0]
+  if call.kind == nnkCall and call.len == 4 and call[0] == bindSym"routeLiteral" and
+      call[1].kind == nnkIntLit and call[1].intVal >= 0 and
+      call[2].kind in {nnkStrLit..nnkTripleStrLit} and call[3] == ctx.headersId:
+    # Private selector metadata. The named action remains the fallback.
+    result = nnkTupleConstr.newTree(direct, call[1], call[2])
+
+proc needsHeaderList(n, headers: NimNode): bool {.compileTime.} =
+  if n.kind in {nnkIdent, nnkSym}: return n.eqIdent(headers)
+  # A bound response constructor takes its final argument by value.
+  let consumes = n.kind in {nnkCall, nnkCommand} and n.len >= 2 and
+    (n[0] == bindSym"routeLiteral" or n[0] == bindSym"routeResponse") and
+    n[^1].kind in {nnkIdent, nnkSym} and n[^1].eqIdent(headers)
+  for i in 0 ..< n.len - ord(consumes):
+    if needsHeaderList(n[i], headers): return true
+
 proc buildHandlerProc(handlerName: NimNode, rewrittenBody: NimNode,
                       ctx: RewriteCtx, direct: NimNode = nil): NimNode {.compileTime.} =
   ## A route can produce a value or a future through one generated body.
@@ -1058,16 +1081,25 @@ proc buildHandlerProc(handlerName: NimNode, rewrittenBody: NimNode,
   let qpId = ctx.qpId
 
   var handlerBodyStmts = newStmtList()
-  handlerBodyStmts.add newVarStmt(ctx.headersId, emptyFields())
+  # A direct action that never modifies the generated list can use an
+  # empty value. Any other use keeps the ordinary mutable binding.
+  if direct != nil and not needsHeaderList(rewrittenBody, ctx.headersId):
+    handlerBodyStmts.add newConstStmt(ctx.headersId, emptyFields())
+  else:
+    handlerBodyStmts.add newVarStmt(ctx.headersId, emptyFields())
   addParserCacheLocals(handlerBodyStmts, rewrittenBody, ctx)
   if rewrittenBody.kind == nnkStmtList:
     for child in rewrittenBody:
       handlerBodyStmts.add child
   else:
     handlerBodyStmts.add rewrittenBody
-  handlerBodyStmts.add newNimNode(nnkReturnStmt).add(
-    newCall(mkIdent("newResponse"), newIntLitNode(200), newStrLitNode(""), ctx.headersId)
-  )
+  # A final return already consumes the list. Leaving an unreachable
+  # second use can force the compiler to retain and destroy an empty
+  # temporary, including when a handler never adds a field.
+  if direct == nil or handlerBodyStmts[^1].kind != nnkReturnStmt:
+    handlerBodyStmts.add newNimNode(nnkReturnStmt).add(
+      newCall(mkIdent("newResponse"), newIntLitNode(200), newStrLitNode(""), ctx.headersId)
+    )
 
   if direct != nil:
     # Keep one body. The selector can use its return value immediately
@@ -1371,7 +1403,7 @@ proc buildRouter(body: NimNode, mutable: bool): NimNode {.compileTime.} =
           let direct = if not mutable and declared(CpsPoll) and canRunDirect(rewrittenBody):
                          genSym(nskProc, "reply")
                        else: nil
-          remember(methodLit, routePathSym, if direct == nil: handlerName else: direct)
+          remember(methodLit, routePathSym, selectorAction(handlerName, direct, rewrittenBody, rwCtx))
           let nameLit = newStrLitNode(routeName)
 
           stmts.add buildHandlerProc(handlerName, rewrittenBody, rwCtx, direct)
@@ -2059,7 +2091,7 @@ proc buildRouter(body: NimNode, mutable: bool): NimNode {.compileTime.} =
                 error("Unsupported HTTP method in route [...]: " & methodNode.strVal, methodNode)
                 continue
               let methodLit = newStrLitNode(methodName)
-              remember(methodLit, patternSym, if direct == nil: handlerName else: direct)
+              remember(methodLit, patternSym, selectorAction(handlerName, direct, rewrittenBody, rwCtx))
               stmts.add quote do:
                 `routesSym`.add RouteEntry(
                   meth: `methodLit`,

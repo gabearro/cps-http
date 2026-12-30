@@ -4,6 +4,7 @@
 ## Supports keep-alive connections and chunked/fixed-length bodies.
 
 import std/[monotimes, strutils, tables]
+from std/atomics import Atomic, load, compareExchange, moRelaxed
 import cps/runtime
 import cps/eventloop
 import cps/transform
@@ -12,25 +13,50 @@ import cps/io/tcp
 import cps/io/buffered
 import cps/io/timeouts
 import ./types
+from ./types {.all.} as replySlots import resetBorrowed
 import ./private/response_fields
+import ./private/http1_framing
 import ./private/header_name
-from ./router import startHttpHandler, ConnectionHandler, connectionHandler
+from ./router {.all.} as routes import startParsedHttp1, ConnectionHandler, connectionHandler
+
+# A release runtime can retain the frame with its ordinary stop closure.
+# Use the private scoped driver only when its matching API is present.
+const CanDrive = declared(tcp.driveReadableSignal) or declared(tcp.driveReadableFrame)
+when declared(tcp.driveReadableSignal):
+  import cps/private/frame_wait
+  from cps/private/socket_stream import nil
+  const
+    CanScopeRead = declared(defineStopCheck) and declared(socket_stream.scopedReadDriver) and
+      declared(socket_stream.socketReadableScoped)
+    CanPackReply = declared(socket_stream.startPackedWrite)
+    CanTransferResponse = compiles(replaceLocalCallback(
+      default(CpsFuture[HttpResponseBuilder]), nil, nil))
+else:
+  const CanScopeRead = false
+  const CanPackReply = false
+  const CanTransferResponse = false
+
+const CanTransferWrite = CanTransferResponse and declared(preparePermitResume) and
+  compiles(replaceLocalCallback(default(CpsVoidFuture), nil, nil))
 
 type
   Http1RequestError = object of CatchableError
     statusCode: int
 
-  ResponsePolicy = object
-    close, http10, head: bool
+  ResponsePolicy = Http1ReplyPolicy
 
   ParseRequestResult = object
     ok: bool
-    req: HttpRequest
-    statusCode: int
-    errBody: string
     closeConn: bool
     reply: ResponsePolicy
     requestBytes: int
+    mappedGeneration: uint64
+    # The request below owns this reader. Keep its identity next to
+    # the storage generation so a hit need not read the transport fields.
+    mappedReader {.cursor.}: BufferedReader
+    req: HttpRequest
+    statusCode: int
+    errBody: string
 
   Http1ServerConnection* = object
     stream*: AsyncStream
@@ -98,7 +124,9 @@ proc parseContentLengthValue(value: ByteView, parsed: var int): bool =
   for ch in value:
     if ch notin Digits: return false
     let digit = ord(ch) - ord('0')
-    if n > (high(int) - digit) div 10: return false
+    const cutoff = high(int) div 10
+    const remainder = high(int) mod 10
+    if n >= cutoff and (n > cutoff or digit > remainder): return false
     n = n * 10 + digit
   parsed = n
   true
@@ -132,11 +160,69 @@ proc responsePolicy(hdr: HeaderParseResult, data: ByteView): ResponsePolicy {.in
   result.close = hdr.hasConnectionClose or (result.http10 and not hdr.hasConnectionKeepAlive)
   result.head = matchesLiteral(view(data.data, hdr.meth.start, hdr.meth.len), "HEAD")
 
-proc parseHttp1Field(line: ByteView, value: ptr ByteView = nil): Http1SpecialHeader {.inline.} =
+# Stable keep-alive connections often send the same field names in the
+# same positions. Describe one validated layout with byte ranges. Names
+# and protocol syntax must match exactly. Validate variable fields and
+# the byte count for a variable body again on every message.
+# A layout does not include any bytes from the body.
+const
+  MaxLayoutBytes = 512
+  LayoutBlock = 16
+  SavedNames = 16
+  NameBytes = MaxLayoutBytes div SavedNames - 1
+static:
+  doAssert NameBytes in 1 .. 31
+  doAssert ord(high(Http1SpecialHeader)) <= 7
+type RequestLayout = object
+  # Keep the key and live request beside the connection's reply slots.
+  # A replacement parse overwrites only parsed. Never reset this whole
+  # object when a read, body or response operation suspends.
+  bodyLen: int
+  ticket: uint64
+  seen, lengthStart, digits, size: uint16
+  parsed: ParseRequestResult
+
+  # Remapping and full scans need these fields. A normal ticket hit
+  # reads the worker's verified plan instead of the private pattern.
+  # With no active layout, the first SavedNames pattern bytes hold
+  # each name's width and kind. The remaining bytes hold the names.
+  pattern: array[MaxLayoutBytes, uint8]
+  pathStart, pathLen, count: uint16
+  reply: ResponsePolicy
+  lineLengths: Http1LineLengths
+  nameCount, resume: uint8
+
+proc `=copy`(dest: var RequestLayout, source: RequestLayout) {.error.}
+
+
+proc fieldLength(line: ByteView, cache: ptr RequestLayout, index: int, kind: var Http1SpecialHeader): int {.inline.} =
+  if cache == nil or index >= int(cache.nameCount):
+    result = http1FieldNameLength(line)
+    if result > 0: kind = classifySpecialHeader(view(line.data, result))
+    return
+  let key = cache.pattern[index]
+  let width = int(key and 31'u8)
+  let start = addr cache.pattern[SavedNames + index * NameBytes]
+  # Check the colon in-place so all NameBytes are available for the token.
+  if width > 0 and width < line.len and line[width] == ':' and
+      equalMem(start, line.data, width):
+    kind = Http1SpecialHeader(key shr 5)
+    return width
+  result = http1FieldNameLength(line)
+  if result > 0: kind = classifySpecialHeader(view(line.data, result))
+  if width > 0:
+    cache.nameCount = uint8(index)
+    cache.resume = 16
+  elif result > 0 and result <= NameBytes:
+    cache.pattern[index] = (uint8(ord(kind)) shl 5) or uint8(result)
+    copyMem(start, line.data, result)
+
+proc parseHttp1Field(line: ByteView, value: ptr ByteView = nil, names: ptr RequestLayout = nil,
+                     index: int = 0, checked = false): Http1SpecialHeader {.inline.} =
   # Validate the entire value. Spaces and tabs are valid even before
   # trimming. Only the special request fields need a trimmed value here.
   # Trailers and extension fields need no additional scan or stored view.
-  let colon = http1FieldNameLength(line)
+  let colon = fieldLength(line, names, index, result)
   if colon == 0: return h1hInvalid
   var first = colon + 1
   var last = line.len
@@ -144,9 +230,9 @@ proc parseHttp1Field(line: ByteView, value: ptr ByteView = nil): Http1SpecialHea
   # the validated name. Every token byte and the colon are legal here.
   const BlockBytes = 16
   let start = if last < BlockBytes: first else: min(first, last - BlockBytes)
-  if not isValidHeaderValue(view(line.data, start, last - start)): return h1hInvalid
+  if not checked and not isValidHeaderValue(view(line.data, start, last - start)):
+    return h1hInvalid
   if value == nil: return h1hOther
-  result = classifySpecialHeader(view(line.data, colon))
   if result != h1hOther:
     while first < last and line[first] in {' ', '\t'}: inc first
     while last > first and line[last - 1] in {' ', '\t'}: dec last
@@ -170,8 +256,28 @@ proc lineEndAt(data: ByteView, lines: ptr HeaderLines,
   let stop = data.find("\r\n", start)
   if stop < 0: data.len else: stop
 
+proc validFieldSpan(data: ByteView, lines: ptr HeaderLines): bool =
+  # Every CRLF inside this block contributes two control bytes. The
+  # scanner recorded their positions, including the final delimiter
+  # just beyond this view. If the count matches, no other byte can be
+  # invalid in a field value. Names and framing still need full checks.
+  if lines == nil or data.len > int(high(uint16)): return false
+  var paired = -1
+  for i in 0 ..< lines[].len:
+    if lines[][i] == data.len:
+      paired = i * 2
+      break
+  if paired < 0: return false
+  template control(i: int): uint8 =
+    let c = data.data[i]
+    (uint8(c < ' ') and uint8(c != '\t')) or uint8(c == '\x7f')
+  var total = 0'u16
+  for i in 0 ..< data.len:
+    total += uint16(control(i))
+  int(total) == paired
+
 proc parseHeaderBlock(headerBlock: ByteView, config: HttpServerConfig,
-                      lines: ptr HeaderLines): HeaderParseResult =
+                      lines: ptr HeaderLines, names: ptr RequestLayout): HeaderParseResult =
   ## Parse a complete header block (request line + headers) synchronously.
   ## The headerBlock does NOT include the trailing \r\n\r\n.
   if headerBlock.len == 0:
@@ -211,6 +317,7 @@ proc parseHeaderBlock(headerBlock: ByteView, config: HttpServerConfig,
     return HeaderParseResult(ok: false, statusCode: 400, errBody: "Bad Request")
 
   # Parse headers from the remaining lines
+  let checked = validFieldSpan(headerBlock, lines)
   var headerCount = 0
   var totalHeaderBytes = 0
   var hostHeaderCount = 0
@@ -240,7 +347,7 @@ proc parseHeaderBlock(headerBlock: ByteView, config: HttpServerConfig,
       return HeaderParseResult(ok: false, statusCode: 431, errBody: "Request Header Fields Too Large")
 
     var val: ByteView
-    case parseHttp1Field(view(headerBlock.data, pos, lineLen), addr val)
+    case parseHttp1Field(view(headerBlock.data, pos, lineLen), addr val, names, headerCount - 1, checked)
     of h1hInvalid:
       return HeaderParseResult(ok: false, statusCode: 400, errBody: "Bad Request")
     of h1hHost:
@@ -359,6 +466,30 @@ proc parseHexChunkSize(value: ByteView, parsed: var int): bool =
   parsed = int(n)
   true
 
+proc fillFixedBody(reader: BufferedReader, required: int,
+                   waiting: var CpsFuture[bool]): bool =
+  # True means the complete message is buffered. Otherwise return EOF
+  # with an empty slot or transfer the exact first deferred/failed fill.
+  assert waiting == nil
+  while reader.available < required:
+    var fill: CpsFuture[bool]
+    when declared(fillAfterPoll) and declared(takeFillError):
+      case reader.pollFillBuffer()
+      of bfpData: continue
+      of bfpEof: return false
+      of bfpError:
+        waiting = failedFuture[bool](reader.takeFillError())
+        return false
+      of bfpWouldBlock, bfpUnsupported:
+        fill = reader.fillAfterPoll()
+    else:
+      fill = reader.fillBuffer()
+    if not fill.finished or fill.hasError:
+      waiting = move(fill)
+      return false
+    if not fill.read(): return false
+  true
+
 proc parseRequestResultWithBody(stream: AsyncStream, reader: BufferedReader,
                                 config: HttpServerConfig,
                                 remoteAddr: string,
@@ -466,7 +597,10 @@ proc parseRequestResultWithBody(stream: AsyncStream, reader: BufferedReader,
         if not received:
           return ParseRequestResult(closeConn: true)
       while reader.available < requestBytes:
-        let filled = await applyReadTimeout(reader.fillBuffer(), config.readTimeoutMs)
+        var bodyWait: CpsFuture[bool] = nil
+        if reader.fillFixedBody(requestBytes, bodyWait): break
+        if bodyWait == nil: return ParseRequestResult(closeConn: true)
+        let filled = await applyReadTimeout(bodyWait, config.readTimeoutMs)
         if not filled:
           return ParseRequestResult(closeConn: true)
     except TimeoutError:
@@ -480,24 +614,56 @@ proc parseRequestResultWithBody(stream: AsyncStream, reader: BufferedReader,
     ok: true, req: req, reply: responsePolicy(hdr, view(reader.bufferData(), hdr.requestBytes)),
     requestBytes: requestBytes)
 
-# Stable keep-alive connections often send the same field names in the
-# same positions. Describe one validated layout with byte ranges. Names
-# and protocol syntax must match exactly. Validate variable fields and
-# the byte count for a variable body again on every message.
-# A layout does not include any bytes from the body.
-const
-  MaxLayoutBytes = 512
-  LayoutBlock = 16
-type RequestLayout = object
-  bodyLen: int
-  seen, size, pathStart, pathLen, count, lengthStart, digits: uint16
-  reply: ResponsePolicy
-  lineLengths: Http1LineLengths
-  pattern: array[MaxLayoutBytes, uint8]
+# Only syntax codes are shared. All offsets, flags, lengths, policies
+# and input bytes belong to their original request or connection.
+const PlanCount = 4
+type HeaderPlans = object
+  codes: array[PlanCount, array[MaxLayoutBytes, uint8]]
+  tickets: array[PlanCount, uint64]
+  sizes: array[PlanCount, uint16]
+
+static: doAssert MaxLayoutBytes <= int(high(uint16))
+
+var
+  localPlans {.threadvar.}: HeaderPlans
+  localNext {.threadvar.}: uint64
+  localLimit {.threadvar.}: uint64
+  reservedPlans: Atomic[uint64]
+
+proc nextPlanTicket(): uint64 =
+  # Reserve a range only when building plans. A parked connection may
+  # migrate or outlive a worker. Tickets never repeat across workers.
+  const Reserve = 4096'u64
+  if localNext == localLimit:
+    var prior = reservedPlans.load(moRelaxed)
+    while true:
+      if prior > high(uint64) - Reserve: return 0
+      let limit = prior + Reserve
+      if reservedPlans.compareExchange(prior, limit, moRelaxed, moRelaxed):
+        localNext = prior
+        localLimit = limit
+        break
+  inc localNext
+  localNext
+
+proc planFor(layout: var RequestLayout, size: int): uint64 {.noinline.} =
+  for i in 0 ..< PlanCount:
+    if int(localPlans.sizes[i]) == size and
+        equalMem(addr localPlans.codes[i][0], addr layout.pattern[0], size):
+      return localPlans.tickets[i]
+  let ticket = nextPlanTicket()
+  if ticket == 0: return 0
+  let slot = int(ticket mod PlanCount.uint64)
+  localPlans.tickets[slot] = 0
+  localPlans.sizes[slot] = 0
+  copyMem(addr localPlans.codes[slot][0], addr layout.pattern[0], size)
+  localPlans.sizes[slot] = uint16(size)
+  localPlans.tickets[slot] = ticket
+  ticket
 
 proc remember(layout: var RequestLayout, hdr: HeaderParseResult, data: ByteView) =
   # Avoid constructing a layout for the first message or on every change
-  # in header size. Only fully buffered messages may use the shortcut.
+  # in header size. A complete validated header can precede a split body.
   layout.size = 0
   let size = hdr.requestBytes
   if size notin LayoutBlock .. MaxLayoutBytes or
@@ -507,6 +673,10 @@ proc remember(layout: var RequestLayout, hdr: HeaderParseResult, data: ByteView)
     return
   # Require two fresh samples before rebuilding a mismatched layout.
   layout.seen = 0
+  # Invalidate every field slot before the first full-layout store.
+  # A partially built layout may still fall back to individual names.
+  layout.nameCount = 0
+  layout.resume = 0
 
   template fixed(first, stop: int) =
     if stop > first:
@@ -588,67 +758,149 @@ proc remember(layout: var RequestLayout, hdr: HeaderParseResult, data: ByteView)
   # The method, HTTP version and Connection fields match byte for byte.
   layout.reply = responsePolicy(hdr, data)
   layout.bodyLen = hdr.parsedContentLength
+  layout.ticket = layout.planFor(size)
   layout.size = uint16(size)
 
-proc validLayout(layout: RequestLayout, data: ptr UncheckedArray[char],
+proc validLayout(layout: ptr RequestLayout, data: ptr UncheckedArray[char],
                  count: int): bool {.inline.} =
-  # Each fixed byte is its own upper and lower bound. The high bit
-  # marks a variable field whose upper bound is the last printable
-  # ASCII byte. Check both bounds before reusing a field offset.
-  var mismatch = 0'u8
-  template check(i: int) =
-    let code = layout.pattern[i]
-    let low = code and 0x7f'u8
-    let upper = min(code, uint8('~'))
-    let x = uint8(data[i])
-    mismatch = mismatch or uint8(x < low) or uint8(x > upper)
-  # Give the compiler complete blocks. The last may overlap the
-  # previous one, but neither load can extend beyond the delimiter.
-  let stop = count - count mod LayoutBlock
-  for i in 0 ..< stop: check(i)
-  if stop != count:
-    for j in 0 ..< LayoutBlock: check(count - LayoutBlock + j)
-  mismatch == 0
+  # No pointer into another thread survives a parser call. A changed
+  # worker, replacement or exhausted ticket counter uses the private
+  # layout. Matching a ticket selects only which bounds to check.
+  let ticket = layout.ticket
+  let slot = int(ticket mod PlanCount.uint64)
+  let pattern =
+    if ticket != 0 and localPlans.tickets[slot] == ticket:
+      addr localPlans.codes[slot]
+    else:
+      unsafeAddr layout.pattern
+  template mismatch(i: int): uint8 =
+    block:
+      let code = pattern[][i]
+      let low = code and 0x7f'u8
+      let upper = min(code, uint8('~'))
+      let x = uint8(data[i])
+      (x - low) or (upper - x)
+  # Cover the full header with two equal spans. Each is the rounded-up
+  # half, so they can overlap but neither extends beyond the delimiter.
+  # Layouts shorter than one block are never admitted by remember.
+  const pair = 2 * LayoutBlock
+  static: doAssert (pair and (pair - 1)) == 0
+  let width = ((count + pair - 1) shr 1) and not (LayoutBlock - 1)
+  let second = count - width
+  assert second >= 0 and second <= width
+  var left, right = 0'u8
+  var i = 0
+  while i != width:
+    left = max(left, mismatch(i))
+    right = max(right, mismatch(second + i))
+    inc i
+  (left or right) < 0x80'u8
 
 proc populate(parsed: ptr ParseRequestResult, stream: AsyncStream, reader: BufferedReader,
               config: HttpServerConfig, remoteAddr: string, hdr: HeaderParseResult) {.inline.} =
   let bodyLen = hdr.parsedContentLength
+  parsed.mappedGeneration = 0
+  parsed.mappedReader = nil
   initBorrowedRequest(parsed.req, stream, reader, config, remoteAddr, hdr,
                       hdr.requestBytes, bodyLen)
   parsed.reply = responsePolicy(hdr, view(reader.bufferData(), hdr.requestBytes))
   parsed.requestBytes = hdr.requestBytes + bodyLen
   parsed.ok = true
 
-proc tryLayout(layout: ptr RequestLayout, parsed: ptr ParseRequestResult,
+proc mapRequestLayout(layout: ptr RequestLayout, parsed: ptr ParseRequestResult,
+                      stream: AsyncStream, reader: BufferedReader, config: HttpServerConfig,
+                      remoteAddr: string, n, length: int, generation: uint64): bool {.noinline.} =
+  # Every byte has just been checked against the current layout. Only
+  # the positions can be reused. A full or pending parse invalidates
+  # the association. New storage or a pipeline offset requires
+  # rebuilding the views even if the request has the same shape.
+  let base = reader.bufferData()
+  template req: untyped = parsed.req
+  if generation == 0 or parsed.mappedGeneration != generation or req.reader != reader:
+    let pathStart = int(layout.pathStart)
+    let pathLen = int(layout.pathLen)
+    let version = pathStart + pathLen + 1
+    let first = version + "HTTP/1.1\r\n".len
+    req.meth = view(base, pathStart - 1)
+    req.path = view(base, pathStart, pathLen)
+    req.httpVersion = view(base, version, "HTTP/1.1".len)
+    req.headers = rawHttp1Headers(view(base, first, n - 4 - first),
+        int(layout.count), layout.lineLengths)
+    bindConnection(req, stream, reader, config, remoteAddr)
+    parsed.reply = layout.reply
+    parsed.mappedGeneration = generation
+    parsed.mappedReader = req.reader
+  req.body = view(base, n, length)
+  parsed.requestBytes = n + length
+  if generation != 0:
+    req.retainReplyInput(view(base, parsed.requestBytes))
+  parsed.ok = true
+  true
+
+proc completeMappedBody(pending: var CpsFuture[ParseRequestResult],
+                        layout: ptr RequestLayout, parsed: ptr ParseRequestResult,
+                        stream: AsyncStream, reader: BufferedReader,
+                        config: HttpServerConfig, remoteAddr: string,
+                        n, length: int) {.noinline.} =
+  # Header bytes and length have passed all layout and limit checks.
+  # A fill can compact or grow the buffer. Do not retain any byte views.
+  var waiting: CpsFuture[bool]
+  if reader.fillFixedBody(n + length, waiting):
+    let generation = when declared(startGeneration): reader.startGeneration() else: 0'u64
+    discard mapRequestLayout(layout, parsed, stream, reader, config,
+                             remoteAddr, n, length, generation)
+  elif waiting == nil:
+    parsed[] = ParseRequestResult(closeConn: true)
+  else:
+    # Only offsets and validated semantics cross a real suspension.
+    # No pointer into the layout or the previous generation escapes.
+    # The existing body continuation only needs the effective close
+    # decision when it reconstructs responsePolicy after its final fill.
+    let pathStart = int(layout.pathStart)
+    let pathLen = int(layout.pathLen)
+    let version = pathStart + pathLen + 1
+    let first = version + "HTTP/1.1\r\n".len
+    let hdr = HeaderParseResult(ok: true, requestBytes: n,
+      lineLengths: layout.lineLengths, headerCount: int(layout.count),
+      meth: ByteRange(start: 0, len: pathStart - 1),
+      path: ByteRange(start: pathStart, len: pathLen),
+      httpVersion: ByteRange(start: version, len: "HTTP/1.1".len),
+      headers: ByteRange(start: first, len: n - 4 - first),
+      hasConnectionClose: layout.reply.close,
+      hasConnectionKeepAlive: not layout.reply.close,
+      sawContentLength: true, parsedContentLength: length)
+    pending = parseRequestResultWithBody(stream, reader, config, remoteAddr, hdr, waiting)
+
+proc tryLayout(pending: var CpsFuture[ParseRequestResult],
+               layout: ptr RequestLayout, parsed: ptr ParseRequestResult,
                stream: AsyncStream, reader: BufferedReader, config: HttpServerConfig,
-               remoteAddr: string): bool {.inline.} =
+               remoteAddr: string, reusedBytes: ptr int = nil): bool {.inline.} =
   if layout == nil or layout.size == 0: return false
   let n = int(layout.size)
   if reader.available < n: return false
-  if not validLayout(layout[], reader.bufferData(), n): return false
+  if not validLayout(layout, reader.bufferData(), n): return false
   var length = layout.bodyLen
   if layout.digits > 0:
     let field = view(reader.bufferData(), int(layout.lengthStart), int(layout.digits))
     if not parseContentLengthValue(field, length): return false
     if config.maxRequestBodySize > 0 and length > config.maxRequestBodySize: return false
-  if length > reader.available - n: return false
-  let pathStart = int(layout.pathStart)
-  let pathLen = int(layout.pathLen)
-  let version = pathStart + pathLen + 1
-  let first = version + "HTTP/1.1\r\n".len
-  let base = reader.bufferData()
-  template req: untyped = parsed.req
-  req.meth = view(base, pathStart - 1)
-  req.path = view(base, pathStart, pathLen)
-  req.httpVersion = view(base, version, "HTTP/1.1".len)
-  req.headers = rawHttp1Headers(view(base, first, n - 4 - first),
-      int(layout.count), layout.lineLengths)
-  req.body = view(base, n, length)
-  bindConnection(req, stream, reader, config, remoteAddr)
-  parsed.reply = layout.reply
-  parsed.requestBytes = n + length
-  parsed.ok = true
-  true
+  if length > reader.available - n:
+    # Preserve the full parser's ordinary status for an unrepresentable
+    # aggregate and never ask for more input before checking that bound.
+    if length > high(int) - n: return false
+    completeMappedBody(pending, layout, parsed, stream, reader, config,
+                       remoteAddr, n, length)
+    return true
+  let generation = when declared(startGeneration): reader.startGeneration() else: 0'u64
+  if generation != 0 and parsed.mappedGeneration == generation and
+      parsed.mappedReader == reader and parsed.requestBytes == n + length:
+    assert parsed.req.reader == reader
+    # The validated layout, current storage and body extent all agree.
+    # Only an inline driver can carry this result into the same turn.
+    if reusedBytes != nil: reusedBytes[] = n + length
+    parsed.ok = true
+    return true
+  mapRequestLayout(layout, parsed, stream, reader, config, remoteAddr, n, length, generation)
 
 proc processHeaderBlockPoll(headerBlock: ByteView, config: HttpServerConfig,
                             stream: AsyncStream, reader: BufferedReader,
@@ -663,7 +915,14 @@ proc processHeaderBlockPoll(headerBlock: ByteView, config: HttpServerConfig,
     parsed[] = ParseRequestResult(closeConn: true)
     return nil
 
-  let hdr = parseHeaderBlock(headerBlock, config, lines)
+  let names = if layout != nil and layout.size == 0: layout else: nil
+  if names != nil:
+    if names.resume > 0:
+      dec names.resume
+    else:
+      for i in int(names.nameCount) ..< SavedNames: names.pattern[i] = 0
+      names.nameCount = uint8(SavedNames)
+  let hdr = parseHeaderBlock(headerBlock, config, lines, names)
   if not hdr.ok:
     if hdr.statusCode == 0:
       parsed[] = ParseRequestResult(closeConn: true)
@@ -686,11 +945,11 @@ proc processHeaderBlockPoll(headerBlock: ByteView, config: HttpServerConfig,
   if layout != nil:
     layout[].remember(hdr, headerBlock)
   let required = hdr.requestBytes + bodyLen
-  while reader.available < required:
-    let fill = reader.fillBuffer()
-    if not fill.finished() or fill.hasError():
-      return parseRequestResultWithBody(stream, reader, config, remoteAddr, hdr, fill)
-    if not fill.read():
+  if reader.available < required:
+    var waiting: CpsFuture[bool]
+    if not reader.fillFixedBody(required, waiting):
+      if waiting != nil:
+        return parseRequestResultWithBody(stream, reader, config, remoteAddr, hdr, waiting)
       parsed[] = ParseRequestResult(closeConn: true)
       return nil
 
@@ -748,35 +1007,44 @@ proc parseRequestPending(stream: AsyncStream, reader: BufferedReader,
     except CatchableError:
       return ParseRequestResult(closeConn: true)
 
-proc startParseRequest(pending: var CpsFuture[ParseRequestResult],
+proc scanRequestHeader(pending: var CpsFuture[ParseRequestResult],
+                       parsed: ptr ParseRequestResult, stream: AsyncStream,
+                       reader: BufferedReader, config: HttpServerConfig,
+                       remoteAddr: string, layout: ptr RequestLayout): bool {.noinline.} =
+  # Reserve line offsets only when the complete header needs parsing.
+  # A partial scan leaves the reader positioned for the next fill.
+  var ends: HeaderLines
+  let idx = reader.readHeaderLines(ends)
+  if idx >= 0:
+    let lines = if ends[0] >= 0: addr ends else: nil
+    pending = processHeaderBlockPoll(
+      view(reader.bufferData(), idx), config, stream, reader, remoteAddr, parsed, lines, layout)
+    return true
+  false
+
+proc continueRequest(pending: var CpsFuture[ParseRequestResult],
                        parsed: ptr ParseRequestResult, stream: AsyncStream,
                        reader: BufferedReader, config: HttpServerConfig,
                        remoteAddr: string, filled = false,
-                       layout: ptr RequestLayout = nil) =
-  # An immediate parse leaves the pending slot untouched. The driver owns
-  # any operation installed there until it settles.
-  assert pending == nil
+                       layout: ptr RequestLayout = nil,
+                       polled = false, first = bfpData) {.noinline.} =
   # The connection consumes bytes logically after parsing. The next fill
   # or compaction waits for the response, keeping all borrowed views valid.
-  template parseAvailable() =
-    if tryLayout(layout, parsed, stream, reader, config, remoteAddr): return
-    var ends: HeaderLines
-    let idx = reader.readHeaderLines(ends)
-    if idx >= 0:
-      let lines = if ends[0] >= 0: addr ends else: nil
-      pending = processHeaderBlockPoll(
-        view(reader.bufferData(), idx), config, stream, reader, remoteAddr, parsed, lines, layout)
+  template parseAvailable(checked: bool = false) =
+    if not checked and tryLayout(pending, layout, parsed, stream, reader, config, remoteAddr): return
+    if scanRequestHeader(pending, parsed, stream, reader, config, remoteAddr, layout):
       return
 
-  if reader.available > 0:
+  if not polled and reader.available > 0:
     parseAvailable()
 
   # A partial initial fill must go through the same size check as a
   # partial later fill before asking the stream for additional bytes.
-  if not filled and not reader.atEof():
-    case reader.pollFillBuffer()
+  if polled or (not filled and not reader.atEof()):
+    let state = if polled: first else: reader.pollFillBuffer()
+    case state
     of bfpData:
-      parseAvailable()
+      parseAvailable(polled)
     of bfpEof, bfpError:
       parsed[] = ParseRequestResult(closeConn: true)
       return
@@ -809,6 +1077,36 @@ proc startParseRequest(pending: var CpsFuture[ParseRequestResult],
 
   pending = parseRequestPending(stream, reader, config, remoteAddr)
 
+proc parseAfterPoll(pending: var CpsFuture[ParseRequestResult],
+                    parsed: ptr ParseRequestResult, stream: AsyncStream,
+                    reader: BufferedReader, config: HttpServerConfig,
+                    remoteAddr: string, layout: ptr RequestLayout,
+                    first: BufferFillPoll, reusedBytes: ptr int = nil) {.inline.} =
+  if first == bfpData and tryLayout(pending, layout, parsed, stream, reader, config, remoteAddr, reusedBytes):
+    return
+  # The general parser consumes that exact result. Do not retry a blocked
+  # read, repeat a layout miss, or bypass a partial header's size check.
+  continueRequest(pending, parsed, stream, reader, config, remoteAddr,
+                  false, layout, polled = true, first = first)
+
+proc startParseRequest(pending: var CpsFuture[ParseRequestResult],
+                       parsed: ptr ParseRequestResult, stream: AsyncStream,
+                       reader: BufferedReader, config: HttpServerConfig,
+                       remoteAddr: string, filled = false,
+                       layout: ptr RequestLayout = nil) {.inline.} =
+  # An immediate parse leaves the pending slot untouched. The driver owns
+  # any operation installed there until it settles.
+  assert pending == nil
+  # Skip the full parser frame only when starting with an empty reader.
+  # Buffered or previously supplied bytes have to be examined first.
+  # On an empty reader pollFillBuffer handles EOF without a read.
+  # Its EOF result goes straight to the same close path below.
+  if filled or reader.available > 0:
+    continueRequest(pending, parsed, stream, reader, config, remoteAddr, filled, layout)
+    return
+  let first = reader.pollFillBuffer()
+  parseAfterPoll(pending, parsed, stream, reader, config, remoteAddr, layout, first)
+
 proc parseRequestResult(stream: AsyncStream, reader: BufferedReader,
                         config: HttpServerConfig,
                         remoteAddr: string = ""): CpsFuture[ParseRequestResult] =
@@ -829,9 +1127,6 @@ proc parseRequest*(stream: AsyncStream, reader: BufferedReader,
     raiseRequestError(parsed.statusCode, parsed.errBody)
   raise newException(streams.AsyncIoError, "Connection closed")
 
-proc statusProhibitsBody(statusCode: int): bool {.inline.} =
-  (statusCode >= 100 and statusCode < 200) or statusCode == 204 or statusCode == 304
-
 proc addInt(s: var string, n: int) {.inline.} =
   if n in 0 .. 9: s.add(char(ord('0') + n))
   elif n > 9: system.addInt(s, n)
@@ -841,26 +1136,6 @@ proc addView(s: var string, value: ByteView) {.inline.} =
   s.setLen(oldLen + value.len)
   if value.len > 0:
     copyMem(addr s[oldLen], value.data, value.len)
-
-proc addStatusLine(s: var string, code: int) {.inline.} =
-  ## Append uncommon status lines directly to the same header buffer.
-  case code
-  of 200: s.add "HTTP/1.1 200 OK\r\n"
-  of 201: s.add "HTTP/1.1 201 Created\r\n"
-  of 204: s.add "HTTP/1.1 204 No Content\r\n"
-  of 301: s.add "HTTP/1.1 301 Moved Permanently\r\n"
-  of 302: s.add "HTTP/1.1 302 Found\r\n"
-  of 304: s.add "HTTP/1.1 304 Not Modified\r\n"
-  of 400: s.add "HTTP/1.1 400 Bad Request\r\n"
-  of 404: s.add "HTTP/1.1 404 Not Found\r\n"
-  of 405: s.add "HTTP/1.1 405 Method Not Allowed\r\n"
-  of 500: s.add "HTTP/1.1 500 Internal Server Error\r\n"
-  else:
-    s.add "HTTP/1.1 "
-    s.addInt(code)
-    s.add ' '
-    s.add statusMessage(code)
-    s.add "\r\n"
 
 proc buildResponseHead(resp: HttpResponseBuilder, sendBody: bool,
                        bodyLengthHint: int, output: var string,
@@ -907,14 +1182,7 @@ proc buildResponseHead(resp: HttpResponseBuilder, sendBody: bool,
     output.add "Connection: close\r\n"
   elif http10 and not sawConnection:
     output.add "Connection: keep-alive\r\n"
-  if noBody:
-    output.add "\r\n"
-  elif resetContentNoPayload or representationLen == 0:
-    output.add "Content-Length: 0\r\n\r\n"
-  else:
-    output.add "Content-Length: "
-    output.addInt(representationLen)
-    output.add "\r\n\r\n"
+  output.addPayloadLength(noBody, resetContentNoPayload, representationLen)
 
 proc buildResponseStringImpl(resp: HttpResponseBuilder,
                              sendBody: bool,
@@ -945,69 +1213,39 @@ proc headBodyLengthHint(resp: HttpResponseBuilder): int =
       break
   resp.body.len
 
-type ResponseHead = object
-  bytes: string
-  status, bodyLen: int
-  http10, admitsBody: bool
+type
+  ExchangePhase = enum
+    readHead, dispatch, sendReply, finishReply, finishClose, nextRequest, done, sentClose,
+    heldReply, heldClose
+  ResponseHead = object
+    bytes: string
+    status, bodyLen: int
+    http10, admitsBody: bool
 
-proc writeConnectionValue(stream: AsyncStream, parsed: ParseRequestResult,
-                          resp: HttpResponseBuilder, output: var ResponseHead,
-                          closeAfter, stop: var bool, writing: var CpsVoidFuture) =
-  if resp.control == rcHandled or resp.statusCode == 0:
-    stop = true  # A streaming or upgraded handler already wrote to the socket.
-    return
-  let http10 = parsed.reply.http10
-  closeAfter = parsed.reply.close
-  let isHead = parsed.reply.head
-  # A field-free response head is fully determined by the status,
-  # representation length and connection semantics. The bytes are owned
-  # by this connection until its previous write has settled. Always take
-  # the body from the current response, including a change to or from HEAD.
-  let simple = resp.headers.len == 0 and not closeAfter
-  var body: ByteView
-  if simple and output.status == resp.statusCode and
-      output.bodyLen == resp.body.len and output.http10 == http10:
-    if not isHead and output.admitsBody: body = resp.body
-  else:
-    let hint = if isHead: headBodyLengthHint(resp) else: -1
-    body = buildResponseHead(resp, not isHead, hint, output.bytes, closeAfter, http10)
-    output.status = if simple: resp.statusCode else: 0
-    output.http10 = http10
-    output.admitsBody = not statusProhibitsBody(resp.statusCode) and resp.statusCode != 205
-    output.bodyLen = resp.body.len
-  when declared(tcp.startWritevBorrowed):
-    if stream of TcpStream:
-      TcpStream(stream).startWritevBorrowed(output.bytes, body.data, body.len, writing)
-      return
-  elif declared(tcp.pollWritevBorrowed):
-    if stream of TcpStream:
-      writing = TcpStream(stream).pollWritevBorrowed(output.bytes, body.data, body.len)
-      return
-  writing = stream.writevBorrowed(addr output.bytes[0], output.bytes.len, body.data, body.len)
+proc formatMessage(output: var ResponseHead, resp: HttpResponseBuilder,
+                   flags: ResponsePolicy, simple: bool,
+                   phase: var ExchangePhase): ByteView {.noinline.} =
+  var closeAfter = flags.close
+  let isHead = flags.head
+  let http10 = flags.http10
+  let hint = if isHead: headBodyLengthHint(resp) else: -1
+  result = buildResponseHead(resp, not isHead, hint, output.bytes, closeAfter, http10)
+  output.status = if simple: resp.statusCode else: 0
+  output.http10 = http10
+  output.admitsBody = not statusProhibitsBody(resp.statusCode) and resp.statusCode != 205
+  output.bodyLen = resp.body.len
+  # Keep this decision through a partial write. Only a successful finish
+  # authorizes an immediate close of the transport.
+  phase = if closeAfter: finishClose else: finishReply
 
-proc writeConnectionResponse(stream: AsyncStream, parsed: var ParseRequestResult,
-                              future: CpsFuture[HttpResponseBuilder],
-                              value: var HttpResponseBuilder, output: var ResponseHead,
-                              closeAfter, stop: var bool, writing: var CpsVoidFuture) =
-  # Both potential owners stay in the connection frame until the write
-  # completes. Borrow a future's response instead of copying its headers.
-  if future == nil:
-    writeConnectionValue(stream, parsed, value, output, closeAfter, stop, writing)
-    return
-  when declared(readBorrowed):
-    let resp {.cursor.} = future.readBorrowed()
-  else:
-    let resp = future.read()
-  writeConnectionValue(stream, parsed, resp, output, closeAfter, stop, writing)
-
-proc parseNextRequest(parsed: var ParseRequestResult, layout: var RequestLayout,
+proc parseNextRequest(layout: var RequestLayout,
                       pending: var CpsFuture[ParseRequestResult],
                       stream: AsyncStream, reader: BufferedReader,
-                      config: HttpServerConfig, keepAlive: bool) {.inline.} =
+                      config: HttpServerConfig, filled: bool) {.inline.} =
   # Put all mutable slots first. A trailing var argument can force a
   # temporary copy of the configuration from this same continuation.
-  startParseRequest(pending, addr parsed, stream, reader, config, "",
-    filled = not keepAlive and reader.available > 0, layout = addr layout)
+  startParseRequest(pending, addr layout.parsed, stream, reader, config, "",
+    filled = filled, layout = addr layout)
 
 proc initialReadWouldBlock(reader: BufferedReader, parsed: var ParseRequestResult): bool =
   # Data may already have arrived with the new connection. Only arm
@@ -1066,10 +1304,10 @@ else:
 
 proc callHandler(parsed: var ParseRequestResult, handler: var ConnectionHandler,
                  response: var CpsFuture[HttpResponseBuilder],
-                 immediate: var HttpResponseBuilder) {.inline.} =
+                 immediate: var HttpResponseBuilder, fixed: ptr Http1ReplyPolicy) {.inline.} =
   # Keep the borrowed request in its slot even when the response
   # and request are fields of the same continuation.
-  startHttpHandler(handler, parsed.req, immediate, response)
+  startParsedHttp1(handler, parsed.req, immediate, response, fixed)
 
 proc failedHandler(response: var CpsFuture[HttpResponseBuilder],
                    immediate: var HttpResponseBuilder, req: HttpRequest): bool =
@@ -1079,8 +1317,9 @@ proc failedHandler(response: var CpsFuture[HttpResponseBuilder],
   immediate = newResponse(500, "Internal Server Error", @[("Connection", "close")])
 
 proc finishMessage(response: var CpsFuture[HttpResponseBuilder],
-                   value: var HttpResponseBuilder) {.inline.} =
-  if response == nil:
+                   value: var HttpResponseBuilder, direct: static bool) {.inline.} =
+  if direct or response == nil:
+    if value.resetBorrowed(): return
     retireFields(value.headers)
     when declared(recycleBody): value.recycleBody()
   else:
@@ -1089,119 +1328,450 @@ proc finishMessage(response: var CpsFuture[HttpResponseBuilder],
   reset(value)
 
 type
-  ExchangePhase = enum
-    readHead, dispatch, sendReply, finishReply, nextRequest, done
-  Exchange = ref object
-    phase: ExchangePhase
+  # An exchange is a single, address-stable value inside the driver's
+  # closure. A ready read, a pending reply and the suspended connection
+  # all keep that same owner alive. No pointer into it crosses an await.
+  Exchange = object
+    # From the transport through the current method and path, all common
+    # decisions are consecutive. The bulk of the request, scratch pattern,
+    # response formatting state and configuration follow that prefix.
     stream: AsyncStream
     reader: BufferedReader
-    config: HttpServerConfig
-    handler: ConnectionHandler
-    peer: string
-    keepAlive, closeAfter, canCloseImmediately: bool
-    turn: PipelineTurn
-    layout: RequestLayout
-    parsed: ParseRequestResult
-    immediate: HttpResponseBuilder
-    output: ResponseHead
+    writing: CpsVoidFuture
     parsedFut: CpsFuture[ParseRequestResult]
     response: CpsFuture[HttpResponseBuilder]
-    writing: CpsVoidFuture
+    phase: ExchangePhase
+    tcpTransport: bool
+    turn: PipelineTurn
+    handler: ConnectionHandler
+    layout: RequestLayout
+    output: ResponseHead
+    immediate: HttpResponseBuilder
+    config: HttpServerConfig
+    peer: string
     failure: ref CatchableError
+    when CanTransferResponse:
+      waiter: Continuation
+      resume: FrameResume
 
-proc newExchange(stream: AsyncStream, config: HttpServerConfig,
-                 handler: HttpHandler, remoteAddr: string): Exchange =
+proc initExchange(x: var Exchange, stream: AsyncStream, config: HttpServerConfig,
+                  handler: HttpHandler, remoteAddr: string) =
   let size = if config.initialReadBufferBytes > 0: config.initialReadBufferBytes
              else: 2048
-  Exchange(stream: stream, reader: newBufferedReader(stream, size),
-    config: config, handler: connectionHandler(handler), peer: remoteAddr,
-    output: ResponseHead(bytes: newStringOfCap(256)))
+  x.stream = stream
+  x.reader = newBufferedReader(stream, size)
+  x.config = config
+  x.handler = connectionHandler(handler)
+  x.peer = remoteAddr
+  x.tcpTransport = stream of TcpStream
+  x.output.bytes = newStringOfCap(256)
 
-proc canWait(x: Exchange): bool {.inline.} =
+proc hasPriorRequest(x: var Exchange): bool {.inline.} =
+  # A successful parse binds the reader before entering the handler.
+  # A pending parse leaves the previous request in place until it settles.
+  x.layout.parsed.req.reader != nil
+
+proc canWait(x: var Exchange): bool {.inline.} =
   # TLS can already hold plaintext internally. Buffered input is also
   # immediately readable and goes through the pipelining budget instead.
-  x.reader.available == 0 and not x.stream.closed and x.stream of TcpStream and
+  x.reader.available == 0 and not x.stream.closed and x.tcpTransport and
     x.stream.waitReadableProc != nil and
-    (x.keepAlive or initialReadWouldBlock(x.reader, x.parsed))
+    (x.hasPriorRequest() or initialReadWouldBlock(x.reader, x.layout.parsed))
 
-proc startMessage(x: Exchange) {.inline.} =
-  x.phase = dispatch
-  if not x.parsed.closeConn:
-    parseNextRequest(x.parsed, x.layout, x.parsedFut, x.stream, x.reader, x.config, x.keepAlive)
+proc startMessage(x: var Exchange, filled = false) {.inline.} =
+  # The initial probe can already have observed EOF or a read error.
+  x.layout.parsed.ok = false
+  if not x.layout.parsed.closeConn:
+    parseNextRequest(x.layout, x.parsedFut, x.stream, x.reader, x.config, filled)
 
-proc startResponse(x: Exchange) {.inline.} =
-  if not x.parsed.ok:
-    x.phase = done
-    return
-  if x.peer.len > 0: x.parsed.req.remoteAddr = move(x.peer)
-  x.parsed.req.retainReplyInput(view(x.reader.bufferData(), x.parsed.requestBytes))
-  x.reader.consumeBuffered(x.parsed.requestBytes)
-  x.turn.startRequest(x.reader.available > 0)
-  x.phase = sendReply
-  try:
-    callHandler(x.parsed, x.handler, x.response, x.immediate)
-  except CatchableError:
-    if failedHandler(x.response, x.immediate, x.parsed.req):
-      x.phase = done
-
-proc startWriting(x: Exchange) {.inline.} =
-  var stop = false
-  x.closeAfter = false
-  try:
-    writeConnectionResponse(x.stream, x.parsed, x.response, x.immediate,
-      x.output, x.closeAfter, stop, x.writing)
-  except CatchableError:
-    stop = true
-  x.phase = if stop: done else: finishReply
-
-proc finishWriting(x: Exchange) {.inline.} =
-  finishMessage(x.response, x.immediate)
-  if x.closeAfter:
-    x.canCloseImmediately = true
-    x.phase = done
-  else:
-    x.keepAlive = true
-    x.phase = nextRequest
-
-type DriveRead = proc(stopped: proc(): bool {.closure.}): bool {.closure.}
-
-proc service(x: Exchange, stopped: proc(): bool {.closure.},
-             keepInput: proc() {.closure.}): bool =
-  x.parsed.ok = false
-  x.startMessage()
-  if x.parsedFut != nil or stopped(): return
-  x.startResponse()
-  if x.response != nil:
-    if not x.response.finished:
-      x.response.addCallback(keepInput)
+when declared(tryPollEmpty):
+  proc startReadyMessage(x: var Exchange, reader: BufferedReader): int {.inline.} =
+    # Only a live, empty reader can be parked. An alias can still supply
+    # bytes or transfer storage before this delivery. A declined probe
+    # leaves both the reader and the current message untouched.
+    assert reader == x.reader and x.parsedFut == nil and not x.layout.parsed.closeConn
+    var first: BufferFillPoll
+    if unlikely(not reader.tryPollEmpty(first)):
+      x.startMessage()
       return
-    # An ordinary handler may return a completed future. Keep the
-    # response there and let the writer borrow it as on a resumed call.
-    if x.response.hasError: return
-  if x.phase == done or stopped(): return
-  x.startWriting()
-  if x.writing != nil:
-    if not x.writing.finished: x.writing.addCallback(keepInput)
-    return
-  if x.phase == done or stopped(): return
-  x.finishWriting()
-  x.phase == nextRequest and x.canWait()
+    # The reader is stable for the connection. Invalidate the previous
+    # result before parsing or dispatching anything from this new fill.
+    # Form the mutable layout reference before borrowing the immutable
+    # configuration. Passing addr x.layout after x.config makes Nim
+    # snapshot the entire configuration on every ready read.
+    let layout = addr x.layout
+    layout.parsed.ok = false
+    parseAfterPoll(x.parsedFut, addr layout.parsed, x.stream, reader,
+                   x.config, "", layout, first, addr result)
 
-proc driveInput(x: Exchange): DriveRead =
-  when declared(tcp.driveReadableFrame):
-    # Cancellation can reach the connection before its frame can attach
-    # to the next operation. Share one keepalive for borrowed request bytes
-    # and both possible response owners, including a partial write.
-    proc keepInput() = discard x.stream
-    result = proc(stopped: proc(): bool {.closure.}): bool =
+proc startResponse(x: var Exchange, reusedBytes = 0): ExchangePhase {.inline.} =
+  # A nonzero extent comes from the same invocation, before any user
+  # code. All fallback and resumed parses use the complete result.
+  if reusedBytes == 0 and not x.layout.parsed.ok: return done
+  if reusedBytes == 0 and x.layout.parsed.mappedGeneration == 0:
+    # The first parse and every awaited parse build fresh request views.
+    # A mapped request already has the peer bound to this reader.
+    if x.peer.len > 0: x.layout.parsed.req.remoteAddr = move(x.peer)
+    x.layout.parsed.req.retainReplyInput(view(x.reader.bufferData(), x.layout.parsed.requestBytes))
+  # Give this request the same pipeline budget without fetching
+  # the reader and both of its offsets again after consumption.
+  let consumed = if reusedBytes != 0: reusedBytes else: x.layout.parsed.requestBytes
+  let more = x.reader.available > consumed
+  x.reader.consumeBuffered(consumed)
+  x.turn.startRequest(more)
+  try:
+    var target: ptr Http1ReplyPolicy
+    when CanPackReply:
+      # Only direct literal actions need to inspect the framing rules.
+      assert x.layout.parsed.reply.prepared == nil
+      if x.tcpTransport: target = addr x.layout.parsed.reply
+    callHandler(x.layout.parsed, x.handler, x.response, x.immediate, target)
+  except CatchableError:
+    if failedHandler(x.response, x.immediate, x.layout.parsed.req): return done
+  sendReply
+
+proc writeStreamValue(x: var Exchange, body: ByteView) {.noinline.} =
+  # Keep the generic future temporary off the direct TCP path. The exchange
+  # owns both spans until the generic stream operation settles.
+  x.writing = x.stream.writevBorrowed(addr x.output.bytes[0], x.output.bytes.len,
+                                    body.data, body.len)
+
+proc writeConnectionValue(x: var Exchange, resp: HttpResponseBuilder): ExchangePhase =
+  if resp.control == rcHandled or resp.statusCode == 0:
+    return done  # A streaming or upgraded handler already wrote to the socket.
+  # The connection owns the head until its previous write settles. Always
+  # take the current body, even if its length or the HEAD policy is unchanged.
+  let simple = resp.headers.len == 0 and not x.layout.parsed.reply.close
+  var body {.noinit.}: ByteView
+  if simple and x.output.status == resp.statusCode and
+      x.output.bodyLen == resp.body.len and x.output.http10 == x.layout.parsed.reply.http10:
+    result = finishReply
+    if x.output.admitsBody and not x.layout.parsed.reply.head:
+      body = resp.body
+    else:
+      body.data = nil
+      body.len = 0
+  else:
+    body = formatMessage(x.output, resp, x.layout.parsed.reply, simple, result)
+
+  if x.tcpTransport:
+    let client {.cursor.} = TcpStream(x.stream)
+    when declared(tcp.startWritevBorrowed):
+      client.startWritevBorrowed(x.output.bytes, body.data, body.len, x.writing)
+      return
+    elif declared(tcp.pollWritevBorrowed):
+      x.writing = client.pollWritevBorrowed(x.output.bytes, body.data, body.len)
+      return
+  x.writeStreamValue(body)
+
+proc sendValue(x: var Exchange, reply: HttpResponseBuilder): ExchangePhase {.inline.} =
+  # Never try a fallback response after the transport has started a write.
+  try:
+    result = x.writeConnectionValue(reply)
+  except CatchableError:
+    result = done
+
+when CanPackReply:
+  proc sendFixed(x: var Exchange, message: ptr FixedHttp1Reply): ExchangePhase {.inline.} =
+    assert x.tcpTransport and x.response == nil
+    # The descriptor owns no request state. Consume it exactly once,
+    # including on errors. The bytes are static even after suspension.
+    x.layout.parsed.reply.prepared = nil
+    let client {.cursor.} = TcpStream(x.stream)
+    try:
+      socket_stream.startPackedWrite(client, message.bytes.data, message.bytes.len,
+                                     message.headLen, x.writing)
+      # No builder or response owner was created for a complete write.
+      # Pending writes take the usual hold and resume path.
+      if x.writing == nil: return nextRequest
+      return finishReply
+    except CatchableError:
+      return done
+
+template sendImmediate(x: var Exchange): ExchangePhase =
+  # Keep the existing dynamic writer directly in the driver's call site.
+  when CanPackReply:
+    block:
+      let message = x.layout.parsed.reply.prepared
+      if message == nil: x.sendValue(x.immediate)
+      else: x.sendFixed(message)
+  else:
+    x.sendValue(x.immediate)
+
+proc writeFuture(x: var Exchange, parked: static bool): ExchangePhase =
+  # Both call sites know the result has settled. A failed result becomes
+  # an error reply directly, without reraising a stored exception.
+  if x.response.hasError:
+    if failedHandler(x.response, x.immediate, x.layout.parsed.req): return done
+    when parked:
+      # Preserve the handoff to the continuation for a failed ready reply.
+      return sendReply
+    else:
+      return x.sendValue(x.immediate)
+  # The response stays in its slot through a deferred write.
+  when declared(readBorrowed):
+    let reply {.cursor.} = x.response.readBorrowed()
+  else:
+    let reply = x.response.read()
+  x.sendValue(reply)
+
+proc startWriting(x: var Exchange): ExchangePhase {.inline.} =
+  if x.response == nil: return x.sendImmediate()
+  x.writeFuture(false)
+
+proc finishWriting(x: var Exchange, phase: ExchangePhase,
+                   direct: static bool = false): ExchangePhase {.inline.} =
+  assert phase in {finishReply, finishClose}
+  finishMessage(x.response, x.immediate, direct)
+  if phase == finishClose: return sentClose
+  nextRequest
+
+when CanDrive:
+  type
+    DriveRead = object
+      # For the continuation only. The ready callback accesses the same
+      # captured variable directly without another reference lookup.
+      current: proc(): var Exchange {.closure.}
+      when CanScopeRead:
+        input: socket_stream.ScopedReadDriver
+      elif declared(tcp.driveReadableSignal):
+        input: tcp.SignalReadDriver
+      else:
+        input: proc(stopped: proc(): bool {.closure.}): bool {.closure.}
+      keep: proc() {.closure.}
+      when CanTransferResponse:
+        ready: proc() {.closure.}
+
+  when CanTransferResponse:
+    proc armResponse(ctx: DriveRead, frame: Continuation,
+                     resume: FrameResume): CpsVoidFuture {.nimcall.} =
+      let x = addr ctx.current()
+      assert x.waiter == nil and x.resume == nil
+      x.waiter = frame
+      x.resume = resume
+      # A parked read already registered a callback to hold the input.
+      # This new callback keeps the same owner through response delivery.
+      # A shared or already completed future uses normal registration.
+      if not x.response.replaceLocalCallback(ctx.keep, ctx.ready):
+        x.response.addCallback(ctx.ready)
+
+    proc awaitResponse(drive: DriveRead): FrameWait[DriveRead] =
+      FrameWait[DriveRead](context: drive, arm: armResponse)
+  else:
+    template awaitResponse(drive: DriveRead): untyped = drive.current().response
+
+  proc holdWrite(x: var Exchange, phase: ExchangePhase,
+                 keepInput: proc() {.closure.}): ExchangePhase =
+    if x.writing.finished: return phase
+    x.writing.addCallback(keepInput)
+    # Only a local write with this exact registration can transfer it.
+    # A later promotion still declines in armWrite without losing the hold.
+    when CanTransferWrite:
+      if x.writing.isLocalFast:
+        if phase == finishReply: return heldReply
+        if phase == finishClose: return heldClose
+    phase
+
+  template service(x, probeSource, keepInput, interrupted: untyped): bool =
+    # Publish only the phase needed on return. Keep entry and exit
+    # cancellation outside the HTTP error handler. Neither an exception
+    # nor a pending write may rearm a socket.
+    block:
+      var again = false
       try:
-        result = service(x, stopped, keepInput)
+        block choosePhase:
+          template finishAt(nextPhase: untyped) =
+            x.phase = nextPhase
+            break choosePhase
+          when declared(tryPollEmpty):
+            let knownBytes = x.startReadyMessage(probeSource)
+          else:
+            const knownBytes = 0
+            x.startMessage()
+          if x.parsedFut != nil or interrupted(): finishAt(dispatch)
+          let responsePhase = x.startResponse(knownBytes)
+          template submitReply(direct: static bool) =
+            if responsePhase == done or interrupted(): finishAt(responsePhase)
+            let writePhase =
+              when direct: x.sendImmediate()
+              else: x.writeFuture(true)
+            if x.writing != nil:
+              finishAt(x.holdWrite(writePhase, keepInput))
+            if writePhase notin {finishReply, finishClose}: finishAt(writePhase)
+            finishAt(x.finishWriting(writePhase, direct))
+          if x.response == nil:
+            submitReply(true)
+          elif not x.response.finished:
+            x.response.addCallback(keepInput)
+            finishAt(responsePhase)
+          else:
+            submitReply(false)
+        # Both runtime drivers recheck the live stream, hook, stop
+        # and reactor before renewing interest on this socket.
+        again = x.phase == nextRequest and x.reader.available == 0
       except CatchableError as err:
         x.failure = err
+      again
+
+  proc driveInput(stream: AsyncStream, config: HttpServerConfig, handler: HttpHandler,
+                  remoteAddr: string): DriveRead =
+    var x: Exchange
+    x.initExchange(stream, config, handler, remoteAddr)
+    proc current(): var Exchange = x
+    result.current = current
+    # Cancellation can reach the connection before its frame attaches to a
+    # pending operation. The keepalive owns the input and both reply slots.
+    proc keepInput() = discard x.stream
+    result.keep = keepInput
+    when CanTransferResponse:
+      proc exchangeReady() =
+        # A resumed continuation may synchronously enter the next request.
+        # Release its slot before running it and never touch it afterwards.
+        let waiter = move(x.waiter)
+        let resume = x.resume
+        x.resume = nil
+        when CanTransferWrite:
+          if x.writing != nil:
+            # Successful void waits can convey a permit from a custom
+            # stream. Preserve the same handoff as an ordinary await.
+            let error = x.writing.getError()
+            if error == nil: preparePermitResume(waiter, x.writing)
+            resume(waiter, error)
+            return
+        resume(waiter, x.response.getError())
+      result.ready = exchangeReady
+    when CanScopeRead:
+      template step(input, interrupted: untyped): bool =
+        service(x, x.reader, keepInput, interrupted)
+      result.input = socket_stream.scopedReadDriver(step)
+    elif declared(tcp.driveReadableSignal):
+      result.input = proc(signal: tcp.FrameSignal): bool =
+        when declared(defineStopCheck):
+          defineStopCheck(interrupted, signal)
+        else:
+          template interrupted(): bool = signal.stopped
+        service(x, x.reader, keepInput, interrupted)
+    else:
+      result.input = proc(stopped: proc(): bool {.closure.}): bool =
+        service(x, x.reader, keepInput, stopped)
+
+else:
+  type DriveRead = object
+    current: proc(): var Exchange {.closure.}
+    keep: proc() {.closure.}
+  template awaitResponse(drive: DriveRead): untyped = drive.current().response
+  proc driveInput(stream: AsyncStream, config: HttpServerConfig, handler: HttpHandler,
+                  remoteAddr: string): DriveRead =
+    var x: Exchange
+    x.initExchange(stream, config, handler, remoteAddr)
+    result.current = proc(): var Exchange = x
+    result.keep = proc() = discard x.stream
+
+when CanTransferWrite:
+  proc armWrite(ctx: DriveRead, frame: Continuation,
+                resume: FrameResume): CpsVoidFuture {.nimcall.} =
+    let x = addr ctx.current()
+    assert x.waiter == nil and x.resume == nil
+    # The parked read has already registered a callback to hold both
+    # spans through completion. On this owner, transfer it in place.
+    # Completed, shared and independently initiated writes fall back to
+    # an ordinary await. A failed transfer changes neither callback.
+    if not x.writing.replaceLocalCallback(ctx.keep, ctx.ready):
+      return x.writing
+    x.waiter = frame
+    x.resume = resume
+
+  proc awaitWrite(drive: DriveRead): FrameWait[DriveRead] =
+    FrameWait[DriveRead](context: drive, arm: armWrite)
+else:
+  template awaitWrite(drive: DriveRead): untyped = drive.current().writing
+
+# Borrow the driver's exchange only for a synchronous phase. A suspension
+# retains the owning closures in the frame and looks up the exchange again
+# when the frame resumes. None of these helpers can itself suspend.
+proc beginTurn(x: var Exchange): bool {.inline.} =
+  x.phase = readHead
+  x.turn.timeToYield()
+
+proc readFailed(x: var Exchange, timeout: bool) =
+  if timeout:
+    x.layout.parsed = ParseRequestResult(statusCode: 408, errBody: "Request Timeout")
+  x.phase = done
+
+proc needsParser(x: var Exchange): bool =
+  if x.failure != nil: raise x.failure
+  if x.phase == readHead:
+    # Only the initial probe in canWait can have filled the reader.
+    # An armed read driver starts with no prefetched data.
+    x.startMessage(not x.hasPriorRequest() and x.reader.available > 0)
+    x.phase = dispatch
+  if x.parsedFut == nil: return false
+  if x.turn.requests > 0 and not x.parsedFut.finished: x.turn.requests = 0
+  if x.hasPriorRequest(): x.peer = move(x.layout.parsed.req.remoteAddr)
+  true
+
+proc finishParse(x: var Exchange) =
+  when declared(readBorrowed):
+    x.layout.parsed = x.parsedFut.readBorrowed()
+  else:
+    x.layout.parsed = x.parsedFut.read()
+  x.parsedFut = nil
+
+proc dispatchFromFrame(x: var Exchange, drive: DriveRead): bool =
+  if x.phase == dispatch:
+    # The handler may cancel this task before returning a pending operation.
+    # Protect the request before the next generated cancellation check.
+    x.phase = x.startResponse()
+    if x.response != nil and not x.response.finished:
+      x.response.addCallback(drive.keep)
+  x.response != nil and x.phase == sendReply
+
+proc pendingResponse(x: var Exchange): bool {.inline.} =
+  if x.response.finished: return false
+  x.turn.requests = 0
+  true
+
+proc responseFailed(x: var Exchange) =
+  if failedHandler(x.response, x.immediate, x.layout.parsed.req): x.phase = done
+
+proc writeFromFrame(x: var Exchange, drive: DriveRead): bool =
+  if x.phase == sendReply:
+    x.phase = x.startWriting()
+    # Protect both spans before the next cancellation check. A local
+    # write may transfer this hold to its real waiter.
+    if x.writing != nil:
+      when CanDrive:
+        x.phase = x.holdWrite(x.phase, drive.keep)
+      else:
+        if not x.writing.finished:
+          x.writing.addCallback(drive.keep)
+  x.writing != nil
+
+proc takeWriteHold(x: var Exchange): bool {.inline.} =
+  if x.turn.requests > 0 and not x.writing.finished: x.turn.requests = 0
+  case x.phase
+  of heldReply: x.phase = finishReply
+  of heldClose: x.phase = finishClose
+  else: return false
+  true
+
+proc endTurn(x: var Exchange): bool {.inline.} =
+  if x.phase in {finishReply, finishClose}:
+    x.phase = x.finishWriting(x.phase)
+  x.phase in {done, sentClose}
+
+proc sendParseError(x: var Exchange): CpsVoidFuture =
+  let msg = addr x.layout.parsed
+  writeResponse(x.stream,
+    newResponse(msg.statusCode, view(msg.errBody), @[("Connection", "close")]))
 
 proc readNext(stream: AsyncStream, timeoutMs: int, drive: DriveRead): auto {.inline.} =
-  when declared(tcp.driveReadableFrame):
-    TcpStream(stream).driveReadableFrame(timeoutMs, drive)
+  when CanScopeRead:
+    socket_stream.socketReadableScoped(TcpStream(stream), timeoutMs, drive.input)
+  elif declared(tcp.driveReadableSignal):
+    TcpStream(stream).driveReadableSignal(timeoutMs, drive.input)
+  elif declared(tcp.driveReadableFrame):
+    TcpStream(stream).driveReadableFrame(timeoutMs, drive.input)
   else:
     waitForNextRequest(stream, timeoutMs)
 
@@ -1210,55 +1780,47 @@ proc handleHttp1Connection*(stream: AsyncStream, config: HttpServerConfig,
                             remoteAddr: string = ""): CpsVoidFuture {.cps.} =
   ## Handle an HTTP/1.1 connection: parse requests in a loop, call the
   ## handler, and write responses. Honors Connection: close.
-  let x = newExchange(stream, config, handler, remoteAddr)
-  let drive = driveInput(x)
+  let drive = driveInput(stream, config, handler, remoteAddr)
   while true:
-    x.parsed.ok = false
-    x.phase = readHead
-    if x.turn.timeToYield():
+    if drive.current().beginTurn():
       await yieldPipeline()
-    if x.canWait():
+    if drive.current().canWait():
       try:
         await readNext(stream, config.readTimeoutMs, drive)
       except TimeoutError:
-        x.parsed = ParseRequestResult(statusCode: 408, errBody: "Request Timeout")
-        x.phase = done
+        drive.current().readFailed(true)
       except CatchableError:
-        x.phase = done
+        drive.current().readFailed(false)
 
-    if x.failure != nil: raise x.failure
-    if x.phase == readHead: x.startMessage()
-    if x.parsedFut != nil:
-      if x.turn.requests > 0 and not x.parsedFut.finished: x.turn.requests = 0
-      if x.keepAlive: x.peer = move(x.parsed.req.remoteAddr)
-      x.parsed = await x.parsedFut
-      x.parsedFut = nil
-    if x.phase == dispatch: x.startResponse()
-    if x.response != nil and x.phase == sendReply:
+    if drive.current().needsParser():
+      # The exchange owns the result until the single reader resumes.
+      discard await drive.current().parsedFut
+      drive.current().finishParse()
+    if drive.current().dispatchFromFrame(drive):
       try:
-        if x.turn.requests > 0 and not x.response.finished: x.turn.requests = 0
-        await x.response
+        if drive.current().pendingResponse():
+          await awaitResponse(drive)
       except CatchableError:
-        if failedHandler(x.response, x.immediate, x.parsed.req):
-          x.phase = done
-    if x.phase == sendReply: x.startWriting()
-    if x.writing != nil:
+        drive.current().responseFailed()
+    if drive.current().writeFromFrame(drive):
       try:
-        if x.turn.requests > 0 and not x.writing.finished: x.turn.requests = 0
-        await x.writing
-        x.writing = nil
+        if drive.current().takeWriteHold():
+          await awaitWrite(drive)
+        else:
+          # Includes a ready ordinary write. The generated await claims
+          # its permit and applies the same failure and cancellation guards.
+          await drive.current().writing
+        drive.current().writing = nil
       except CatchableError:
-        x.phase = done
-    if x.phase == finishReply: x.finishWriting()
-    if x.phase == done: break
+        drive.current().phase = done
+    if drive.current().endTurn(): break
 
-  if x.parsed.statusCode != 0:
+  if drive.current().layout.parsed.statusCode != 0:
     try:
-      await writeResponse(stream,
-        newResponse(x.parsed.statusCode, view(x.parsed.errBody), @[("Connection", "close")]))
+      await drive.current().sendParseError()
     except CatchableError:
       discard
-  if x.canCloseImmediately and stream of TcpStream:
+  if drive.current().phase == sentClose and stream of TcpStream:
     TcpStream(stream).closeImmediately()
   else:
     stream.close()

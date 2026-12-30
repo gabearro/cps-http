@@ -2,6 +2,7 @@
 ## Generated code can transfer a temporary body. Public procedures keep
 ## their original string parameters, including when stored as callbacks.
 import ../types
+from ../types {.all.} as replySlots import canReuseResponseFields
 
 ## A small, empty response header list for the next call on this thread.
 ## Only the HTTP/1 driver returns an inline response, after writing both
@@ -21,7 +22,7 @@ when defined(gcArc) or defined(gcOrc) or defined(gcAtomicArc):
 
 proc reserveFields*(size: int): ResponseFields {.inline.} =
   ## Take ownership of an empty list with at least the requested capacity.
-  when compiles(spare.capacity):
+  when declared(spare) and canReuseResponseFields:
     if size > 0 and spare.capacity >= size:
       return move(spare)
   newSeqOfCap[(string, string)](size)
@@ -29,16 +30,16 @@ proc reserveFields*(size: int): ResponseFields {.inline.} =
 proc offerFields*(fields: var ResponseFields) {.inline.} =
   ## A directly awaited endpoint can take a cleared list before middleware
   ## adds fields. Never displace a list already supplied by the application.
-  when compiles(spare.capacity):
+  when declared(spare) and canReuseResponseFields:
     if fields.capacity == 0 and spare.capacity > 0:
       fields = move(spare)
 
 proc retireFields*(fields: var ResponseFields) {.inline.} =
   ## ARC and ORC sequences have value semantics. Keep the allocation
   ## only, releasing all header names and values at the end of the write.
-  when compiles(spare.capacity):
-    if fields.capacity <= MaxFields and
-        fields.capacity > spare.capacity and not closed:
+  when declared(spare) and canReuseResponseFields:
+    let size = fields.capacity
+    if size > 0 and size <= MaxFields and size > spare.capacity and not closed:
       when declared(onThreadDestruction):
         if not cleanup:
           cleanup = true

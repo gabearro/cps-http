@@ -2,6 +2,23 @@
 # views and the same validators and capture storage as ordinary matching.
 import std/macros
 
+# Test the action itself. Assignment could invoke an application
+# converter and prove the effects of a different callback.
+type
+  ReadyAction = proc(req: HttpRequest, pp, qp: RouteParams): HttpResponseBuilder {.
+    closure, raises: [].}
+  ReadyProc = proc(req: HttpRequest, pp, qp: RouteParams): HttpResponseBuilder {.
+    nimcall, raises: [].}
+
+proc continuePassed(plan: Router, req: HttpRequest, next: int,
+                    value: var HttpResponseBuilder,
+                    pending: var CpsFuture[HttpResponseBuilder]) {.noinline.} =
+  # The action has already run. Settle its response once, then continue
+  # strictly after the selected declaration. Keep the step off ready paths.
+  var step = RouteStep(next: next)
+  let current = settleRoute(plan, req, step, value, nil)
+  finishRoutes(plan, req, step, current, value, pending)
+
 proc withSelector(router: Router, selectRoute: RouteSelector,
                   canonical: CanonicalSelector): HttpHandler =
   for route in router.routes.mitems:
@@ -14,15 +31,31 @@ proc withSelector(router: Router, selectRoute: RouteSelector,
   router.canonical = canonical
   toHandler(router)
 
-proc finalParam(path: ByteView, prefix, name, kind: static[string],
-                captures: var RouteParams): bool {.inline.} =
-  if path.len <= prefix.len or not path.startsWith(prefix): return false
-  let part = path[prefix.len ..< path.len]
-  for ch in part:
-    if ch in {'/', '?', '%', '+'}: return false
-  if not validateFixedType(part, kind): return false
-  captures.addParam(name, part)
-  true
+const requiresPathScan = block:
+  # Reject a second segment, a query or a byte needing URL decoding.
+  # ByteView iterates bytes, so all indices are in range.
+  var stop: array[char, bool]
+  for ch in "/?%+": stop[ch] = true
+  stop
+
+proc finalParam(path: ByteView, prefix, kind: static[string]): ByteView {.inline, noinit.} =
+  # A valid trailing capture is nonempty. An empty view sends this
+  # candidate through the ordinary ordered scan if no other test matches.
+  block candidate:
+    if path.len <= prefix.len or not path.startsWith(prefix): break candidate
+    let part = view(path.data, prefix.len, path.len - prefix.len)
+    for ch in part:
+      if requiresPathScan[ch]: break candidate
+    if validateFixedType(part, kind): return part
+  result.data = nil
+  result.len = 0
+
+proc finalCapture(part: ByteView, name: static[string]): RouteParams {.inline.} =
+  # The selector has already verified the prefix and exactly one
+  # non-empty, undecoded trailing parameter.
+  const key = name
+  result.count = 1
+  result.entries[0] = (view(key), part)
 
 macro fixedHandler*(router: Router, specs: static[seq[(string, seq[PathSegment])]],
                     actions: untyped = nil): untyped =
@@ -149,19 +182,19 @@ macro fixedHandler*(router: Router, specs: static[seq[(string, seq[PathSegment])
   # optional parameters, catch-alls and patterns requiring normalization.
   let target = genSym(nskLet, "path")
   let directVerb = genSym(nskLet, "method")
-  let outParams = genSym(nskVar, "params")
   let request = genSym(nskParam, "request")
   let plan = genSym(nskParam, "plan")
-  let state = genSym(nskParam, "state")
+  let pending = genSym(nskParam, "pending")
   let output = genSym(nskParam, "output")
   let direct = genSym(nskProc, "canonicalRoute")
-  var tests = newStmtList()
+  let fixed = genSym(nskParam, "fixedReply")
+  var byMethod = initOrderedTable[string, NimNode]()
   block prefix:
     for i, pattern in patterns:
       if i >= 8 or pattern[0] == "*": break
       let segments = pattern[1]
       var path = ""
-      var match: NimNode
+      var match, capture, suffix: NimNode
       for j, seg in segments:
         path.add '/'
         case seg.kind
@@ -170,26 +203,99 @@ macro fixedHandler*(router: Router, specs: static[seq[(string, seq[PathSegment])
           path.add seg.value
         of pskParam:
           if j != segments.high or seg.optional: break prefix
-          match = newCall(bindSym"finalParam", target, newLit(path),
-              newLit(seg.paramName), newLit(seg.paramType), outParams)
+          suffix = genSym(nskLet, "suffix")
+          match = newCall(bindSym"finalParam", target, newLit(path), newLit(seg.paramType))
+          capture = newCall(bindSym"finalCapture", suffix, newLit(seg.paramName))
         of pskWildcard:
           break prefix
-      # Only patterns with a capture need mutable parameter storage.
-      let params = if match == nil: newDotExpr(plan, ident"emptyParams") else: outParams
+      # Keep parameter storage and its cleanup inside the matching branch.
+      let params = if capture == nil: newDotExpr(plan, ident"emptyParams") else: genSym(nskLet, "params")
       if match == nil:
         if path.len == 0: path = "/"
         match = newCall(bindSym"==", target, newLit(path))
-      let test = infix(newCall(bindSym"==", directVerb, newLit(pattern[0])), "and", match)
       let index = newLit(i)
       var action = quote do: `plan`.routes[`index`].immediate
       when declared(CpsPoll):
         if actions.kind == nnkBracket and actions.len == patterns.len and
             actions[i].kind != nnkNilLit:
           action = actions[i]
-      let found = quote do:
-        return invokeSelected(`plan`, `request`, `index`, `params`,
-                              `plan`.emptyParams, `state`, `output`, nil, true, `action`)
-      tests.add newIfStmt((test, found))
+      var branch = newStmtList()
+      # selectorAction encodes a whole literal reply as (proc, code, bytes).
+      # Its registered adapter handles previous owners and wrapped routes.
+      let invariant = action.kind == nnkTupleConstr and action.len == 3 and
+        action[0].kind == nnkSym and action[0].symKind == nskProc and
+        action[1].kind == nnkIntLit and action[1].intVal >= 0 and
+        action[2].kind in {nnkStrLit..nnkTripleStrLit}
+      if invariant:
+        let code = action[1]
+        let bytes = action[2]
+        let reset = bindSym"resetBorrowed"
+        # selectorAction verified the whole handler and all its arguments.
+        # Limit the extra literal retained in a binary for large static assets.
+        var offer = newStmtList()
+        if code.intVal > 0 and bytes.strVal.len <= 4096:
+          let message = fixedResponse(code.intVal.int, bytes.strVal)
+          let wire = newLit(message.wire)
+          let prefix = newLit(message.headLen)
+          offer.add quote do:
+            if `fixed` != nil and not (`fixed`[].close or `fixed`[].http10 or `fixed`[].head):
+              # A global immutable descriptor keeps the literal available
+              # through a partial write on any worker.
+              const encoded = `wire`
+              let descriptor {.global.} = FixedHttp1Reply(bytes: view(encoded), headLen: `prefix`)
+              `fixed`[].prepared = unsafeAddr descriptor
+              return
+        branch.add quote do:
+          if `plan`.routes[`index`].bound == directAction:
+            `offer`
+            if not `reset`(`output`): system.reset(`output`)
+            const text = `bytes`
+            `output`.statusCode = `code`
+            `output`.body = view(text)
+            return
+      if capture != nil: branch.add newLetStmt(params, capture)
+      if invariant:
+        branch.add quote do:
+          pollStored(`plan`, `request`, `index`, `params`, `output`, `pending`)
+          return
+      else:
+        # A factory may throw before it returns the callback. Inspect only
+        # named procedures and let normal invocation resolve other expressions.
+        var noThrow = newLit(false)
+        if action.kind == nnkSym and action.symKind == nskProc:
+          noThrow = quote do: typeof(`action`) is ReadyProc or typeof(`action`) is ReadyAction
+        branch.add quote do:
+          when `noThrow`:
+            if `plan`.routes[`index`].bound != directAction:
+              pollStored(`plan`, `request`, `index`, `params`, `output`, `pending`)
+            elif not publishSelected(`output`, `action`(`request`, `params`, `plan`.emptyParams)):
+              continuePassed(`plan`, `request`, `index` + 1, `output`, `pending`)
+          else:
+            var step: RouteStep
+            let current = invokeSelected(`plan`, `request`, `index`, `params`,
+                                         `plan`.emptyParams, step, `output`, nil, true, `action`, true)
+            finishRoutes(`plan`, `request`, step, current, `output`, `pending`)
+          return
+      if suffix == nil:
+        branch = newIfStmt((match, branch))
+      else:
+        let matched = branch
+        branch = quote do:
+          let `suffix` = `match`
+          if `suffix`.len > 0:
+            `matched`
+      byMethod.mgetOrPut(pattern[0], newStmtList()).add branch
+
+  # Prefix entries have exact methods. Keep registration order within
+  # each verb, including explicit pass, then let the ordinary scan handle
+  # implicit HEAD, OPTIONS, wildcards, optional captures and misses.
+  var tests = newStmtList()
+  if byMethod.len > 0:
+    let selectVerb = newNimNode(nnkIfStmt)
+    for meth, candidates in byMethod:
+      let matches = newCall(bindSym"==", directVerb, newLit(meth))
+      selectVerb.add nnkElifBranch.newTree(matches, candidates)
+    tests.add selectVerb
 
   let choose = genSym(nskProc, "chooseRoute")
   let selector = if tests.len > 0: direct else: newNilLit()
@@ -200,11 +306,11 @@ macro fixedHandler*(router: Router, specs: static[seq[(string, seq[PathSegment])
                     `allowed`: ptr AllowedMethods): int {.nimcall.} =
         `code`
         return -1
-      proc `direct`(`plan`: Router, `request`: HttpRequest, `state`: var RouteStep,
-                    `output`: var HttpResponseBuilder): RouteStatus {.closure, used.} =
+      proc `direct`(`plan`: Router, `request`: HttpRequest, `output`: var HttpResponseBuilder,
+                    `pending`: var CpsFuture[HttpResponseBuilder],
+                    `fixed`: ptr Http1ReplyPolicy) {.closure, used.} =
         let `directVerb` = `request`.meth
         let `target` = `request`.path
-        var `outParams`: RouteParams
         `tests`
-        return rsPass
+        pollStored(`plan`, `request`, -1, `plan`.emptyParams, `output`, `pending`)
       withSelector(`router`, `choose`, `selector`)

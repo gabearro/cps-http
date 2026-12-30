@@ -12,6 +12,7 @@ import cps/concurrency/taskgroup
 import cps/io/streams
 import cps/io/tcp
 import cps/io/buffered
+from cps/io/timeouts import withTimeout
 import cps/http/server/types
 import cps/http/server/http1 as http1_server
 import cps/http/server/http2 as http2_server
@@ -475,6 +476,81 @@ block testInitialConnectionRead:
   setLocalFutureDefault(previous)
   echo "PASS: initial data, delayed first bytes, limits, timeout and early close"
 
+block testCloseAfterPendingWrite:
+  # The first request can arrive in two fills before and after the
+  # initial probe. The second closes only after the write succeeds.
+  proc waitChecked(f: CpsVoidFuture) =
+    let timed = withTimeout(f, 3000)
+    runCps(timed)
+    timed.read()
+
+  proc exchange(early, requested, fails: bool) =
+    let listener = tcpListen("127.0.0.1", 0)
+    let accepted = listener.accept()
+    let client = runCps(tcpConnect("127.0.0.1", listener.localPort))
+    let peer = runCps(accepted)
+    listener.close()
+    let first = newCpsVoidFuture()
+    let sending = newCpsVoidFuture()
+    let written = newCpsVoidFuture()
+    var calls, writes, graceful: int
+    let closeTransport = peer.closeProc
+    peer.closeProc = proc(s: AsyncStream) =
+      inc graceful
+      closeTransport(s)
+    peer.writevBorrowedProc = proc(s: AsyncStream, head: pointer, hn: int,
+                                    body: pointer, bn: int): CpsVoidFuture =
+      inc writes
+      if writes == 1:
+        first.complete()
+        return completedVoidFuture()
+      let expected = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\n"
+      doAssert writes == 2 and hn == expected.len and bn == 1
+      doAssert equalMem(head, unsafeAddr expected[0], hn)
+      sending.complete()
+      written
+    let handler: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+      inc calls
+      doAssert req.remoteAddr == "peer" and req.path == (if calls == 1: "/a" else: "/b")
+      if calls == 2 and not requested:
+        return completedFuture(newResponse(200, "b", @[("Connection", "close")]))
+      completedFuture(newResponse(200, "a"))
+
+    const prefix = "GET /a HTTP/1.1\r\nHo"
+    const suffix = "st: test\r\n\r\n"
+    if early:
+      waitChecked(client.AsyncStream.write(prefix))
+      waitChecked(peer.waitReadableProc(peer))
+    let config = HttpServerConfig(readTimeoutMs: 2000)
+    let connection = handleHttp1Connection(peer, config, handler, "peer")
+    doAssert not connection.finished and calls == 0
+    waitChecked(client.AsyncStream.write(if early: suffix else: prefix & suffix))
+    waitChecked(first)
+    let close = if requested: "Connection: close\r\n" else: ""
+    waitChecked(client.AsyncStream.write("GET /b HTTP/1.1\r\nHost: test\r\n" & close & "\r\n"))
+    waitChecked(sending)
+    doAssert not peer.closed and not connection.finished and calls == 2
+    if fails: written.fail(newException(system.IOError, "late write failure"))
+    else: written.complete()
+    waitChecked(connection)
+    doAssert peer.closed and calls == 2 and writes == 2
+    doAssert graceful == ord(fails)
+    peer.closeProc = nil
+    peer.writevBorrowedProc = nil
+    client.closeImmediately()
+    discard getEventLoop().poll()
+
+  let previous = localFutureDefaultEnabled()
+  for local in [false, true]:
+    setLocalFutureDefault(local)
+    for early in [false, true]:
+      for requested in [false, true]:
+        for fails in [false, true]:
+          exchange(early, requested, fails)
+  setLocalFutureDefault(previous)
+  echo "PASS: closing a pending reply distinguishes completion from failure"
+
+
 block testConnectionPeerAndFields:
   # The next pipelined request can start inside the callback of the last write.
   let stream = AsyncStream()
@@ -568,6 +644,46 @@ block testKeepAliveReplyPolicy:
   for i in 7..8: doAssert sent[i] == buildResponseString(newResponse(205, "abc"))
   doAssert sent[9] == buildResponseString(newResponse(200, "abc", @[("Connection", "close")]))
   echo "PASS: reply policy and peer across header, handler and write suspension"
+
+block testSinglePollHandoff:
+  # First input, blocked read, split header, pipeline and EOF. A new
+  # parser frame must not repeat a transport result already consumed.
+  let stream = AsyncStream()
+  let readable = newCpsVoidFuture()
+  var count, arms, writes: int
+  var paths: seq[string]
+  stream.readIntoProc = proc(s: AsyncStream, dst: pointer, size: int): int =
+    inc count
+    var data: string
+    case count
+    of 1: data = "GET /a HTTP/1.1\r\nHost: test\r\n\r\n"
+    of 2: return -1
+    of 3:
+      doAssert readable.finished and arms == 1
+      data = "GET /b HTTP/1.1\r\nHo"
+    of 4:
+      data = "st: test\r\n\r\nGET /c HTTP/1.1\r\nHost: test\r\n\r\n"
+    of 5: return 0
+    else: doAssert false, "extra transport call"
+    doAssert data.len <= size
+    copyMem(dst, unsafeAddr data[0], data.len)
+    data.len
+  stream.waitReadableProc = proc(s: AsyncStream): CpsVoidFuture =
+    inc arms
+    doAssert arms == 1 and count == 2
+    readable
+  stream.writeProc = proc(s: AsyncStream, data: string): CpsVoidFuture =
+    inc writes
+    cachedCompletedVoidFuture()
+  let handler: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+    paths.add req.path.toString()
+    completedFuture(newResponse(200, paths[^1]))
+  let done = handleHttp1Connection(stream, HttpServerConfig(), handler)
+  doAssert count == 2 and arms == 1 and writes == 1 and not done.finished
+  readable.complete()
+  runCps(done)
+  doAssert stream.closed and count == 5 and arms == 1 and writes == 3
+  doAssert paths == @["/a", "/b", "/c"]
 
 block testKeepAliveOffsets:
   # A sequence of same-size headers is interrupted by front-of-buffer

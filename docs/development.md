@@ -54,6 +54,13 @@ preserves the future. If the handler suspends, the driver waits for
 that same operation. A saved `next` keeps its own route bindings and
 can be called again. Keep an owned copy of request bytes needed later.
 
+For a complete literal response on an eligible direct route, the DSL
+can encode the HTTP/1.1 status, length and payload at compile time. It
+limits this extra copy to bodies of at most 4,096 bytes. The router
+still matches every request. HEAD, HTTP/1.0, connection close and
+wrapped routes use the ordinary writer. A partial write retains the
+same immutable bytes and resumes at the first unsent offset.
+
 ## Request and response lifetimes
 
 The HTTP/1 driver advances the reader after parsing a request. It keeps
@@ -77,6 +84,13 @@ For one nonempty body with a single Content-Length, the layout can
 accept a new decimal value at the same offsets. The parser reads the
 digits again, checks the configured size limit and requires the whole
 body to be buffered. Repeated lengths keep their validated spelling.
+
+Each worker can share the validation pattern for a header layout.
+A connection keeps its own pattern in case the worker slot changes.
+Only a successful validation against the current bytes can reuse the
+request views. The reader, storage generation, starting offset and
+message length must also agree. If a body is incomplete, the parser
+keeps the first outstanding fill and waits for the remaining bytes.
 
 For a fresh parse the delimiter scan records up to sixteen line
 endings in temporary storage. Additional fields follow the same parser
@@ -114,6 +128,22 @@ eligible route. Middleware on an earlier route runs before any later
 handler, including when a handler suspends. If the final matching
 handler passes, dispatch continues to the not-found handler. A method
 with no matching handler for an otherwise valid path still returns 405.
+
+The HTTP/1 read driver owns one exchange in its closure. It keeps the
+transport, operation slots, handler and active request fields together,
+ahead of the larger validation pattern, response builder and configuration.
+The continuation borrows the exchange for one synchronous phase at a
+time. After an `await`, it obtains the exchange from the owning closure
+again. No pointer to a field serves as the lifetime guard for a pending
+operation.
+
+When an idle socket becomes readable, the connection can parse, call
+the handler and write a complete reply before returning to the loop.
+A suspended handler or partial write hands control to the connection
+frame. It first registers a callback that keeps the exchange and its
+borrowed bytes alive. On the same owner the frame can take over that
+registration. Shared or already completed futures follow ordinary
+delivery. The connection checks for buffered input before rearming.
 
 The HTTP/1 driver yields after 32 consecutive buffered requests or
 about 150 µs of pipelined work. It checks elapsed time between messages

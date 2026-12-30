@@ -151,30 +151,31 @@ type
     onStartCallbacks*: seq[proc()]
     onShutdownCallbacks*: seq[proc()]
 
-proc view*(s: openArray[char]): ByteView {.inline.} =
+template initView(dest: var ByteView, size: int, first: untyped) =
+  # Every exit initializes both scalar fields. Keep the address expression
+  # inside the positive-length branch so empty arrays need no first element.
+  if size > 0:
+    dest.data = first
+    dest.len = size
+  else:
+    dest.data = nil
+    dest.len = 0
+
+proc view*(s: openArray[char]): ByteView {.inline, noinit.} =
   ## Borrow a string's storage. The caller must keep `s` alive and unchanged.
-  if s.len > 0:
-    result = ByteView(data: cast[ptr UncheckedArray[char]](unsafeAddr s[0]), len: s.len)
+  initView(result, s.len, cast[ptr UncheckedArray[char]](unsafeAddr s[0]))
 
-proc view*(bytes: openArray[byte]): ByteView {.inline.} =
+proc view*(bytes: openArray[byte]): ByteView {.inline, noinit.} =
   ## Borrow a byte sequence's storage. The caller must keep it alive unchanged.
-  if bytes.len > 0:
-    result = ByteView(
-      data: cast[ptr UncheckedArray[char]](unsafeAddr bytes[0]),
-      len: bytes.len)
+  initView(result, bytes.len, cast[ptr UncheckedArray[char]](unsafeAddr bytes[0]))
 
-proc view*(data: ptr UncheckedArray[char], len: int): ByteView {.inline.} =
+proc view*(data: ptr UncheckedArray[char], len: int): ByteView {.inline, noinit.} =
   ## Borrow `len` characters beginning at `data`.
-  if len > 0:
-    result = ByteView(data: data, len: len)
+  initView(result, len, data)
 
-proc view*(data: ptr UncheckedArray[char], start, len: int): ByteView {.inline.} =
+proc view*(data: ptr UncheckedArray[char], start, len: int): ByteView {.inline, noinit.} =
   ## Borrow a subrange of pointer-backed character storage.
-  if len > 0:
-    result = ByteView(
-      data: cast[ptr UncheckedArray[char]](addr data[start]),
-      len: len
-    )
+  initView(result, len, cast[ptr UncheckedArray[char]](addr data[start]))
 
 proc toString*(v: ByteView): string =
   ## Materialize request bytes for storage beyond the handler lifetime.
@@ -330,9 +331,7 @@ proc eqCaseInsensitive*(a, b: ByteView): bool {.inline.} =
 proc startsWith*(v: ByteView, prefix: string): bool {.inline.} =
   ## Test whether a borrowed view starts with `prefix`.
   if prefix.len > v.len: return false
-  for i in 0 ..< prefix.len:
-    if v.data[i] != prefix[i]: return false
-  true
+  prefix.len == 0 or equalMem(addr v.data[0], unsafeAddr prefix[0], prefix.len)
 
 proc find*(v: ByteView, needle: char, start = 0): int {.inline.} =
   ## Find a byte in the remaining range, including embedded NULs.
@@ -454,6 +453,23 @@ when declared(completeOwned):
     ## Publish a response when the application finishes its own future.
     ## A last use transfers its header list; retained values remain independent.
     fut.completeOwned(val)
+
+# A failed generic probe can appear to succeed if another module already
+# tried the same type on older Nim. Give the sequence probe a private type.
+const canReuseResponseFields = block:
+  type ProbeField = distinct (string, string)
+  declared(capacity) and compiles(default(seq[ProbeField]).capacity >= 0)
+
+proc resetBorrowed(resp: var HttpResponseBuilder): bool {.inline.} =
+  ## A builder with only non-owning values can be cleared in place.
+  ## Even an empty list can own spare capacity, so check both.
+  when canReuseResponseFields:
+    if resp.bodyStorage == nil and resp.headers.len == 0 and resp.headers.capacity == 0:
+      resp.statusCode = 0
+      resp.control = rcNone
+      resp.body.data = nil
+      resp.body.len = 0
+      return true
 
 proc clearBody*(resp: var HttpResponseBuilder) {.inline.} =
   ## Release this response's ownership without changing other copies.
@@ -600,12 +616,17 @@ proc inReplyInput*(req: HttpRequest, body: ByteView): bool {.inline.} =
   let start = cast[uint](body.data)
   start >= base and start - base <= uint(input.len - body.len)
 
+proc copyResponseView(statusCode: int, body: ByteView): HttpResponseBuilder {.noinline.} =
+  # Keep allocation, storage reuse and copying in one shared routine.
+  # A route that borrows a retained slice needs none of this machinery.
+  result.statusCode = statusCode
+  result.copyBody(body)
+
 proc newResponse*(req: HttpRequest, statusCode: int,
                   body: ByteView): HttpResponseBuilder {.inline.} =
   ## Borrow an input slice through the write. Own any other nonempty view.
   if body.len <= 0 or req.inReplyInput(body): return newResponse(statusCode, body)
-  result.statusCode = statusCode
-  result.copyBody(body)
+  copyResponseView(statusCode, body)
 
 proc passRouteResponse*(headers: seq[(string, string)] = @[]): HttpResponseBuilder =
   ## Internal control response used by router `pass()`.

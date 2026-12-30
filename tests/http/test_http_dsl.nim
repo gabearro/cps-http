@@ -4098,6 +4098,138 @@ block testOwnedSlices:
   for i, reply in saved: doAssert reply.body == expected[i]
   echo "PASS: borrowed slices become independent before reuse"
 
+block testReadyWriteOutcome:
+  # The response may already be available when an ordinary stream supplies
+  # a completed write. No second fallback is valid once a write was tried.
+  type
+    ReplyEnd = enum success, failure, cancelled
+    SendEnd = enum sent, delayed, raised, failed
+  when declared(grantPermit) and declared(abandonResumePermit):
+    type Credit = ref object of PermitSource
+      returned: int
+    proc restore(permit: PermitSource) {.nimcall.} =
+      inc Credit(permit).returned
+
+    let control = Credit(returnPermit: restore)
+    let available = newCpsVoidFuture()
+    available.grantPermit(control)
+    available.complete()
+    let witness = Continuation()
+    witness.preparePermitResume(available)
+    witness.abandonResumePermit()
+    doAssert control.returned == 1
+
+  proc exchange(replyEnd: ReplyEnd, sendEnd: SendEnd, share: bool) =
+    let source = newCpsFuture[HttpResponseBuilder]()
+    let writing = newCpsVoidFuture()
+    if share:
+      source.ensureShared()
+      writing.ensureShared()
+    case replyEnd
+    of failure: source.fail(newException(ValueError, "endpoint"))
+    of cancelled: source.cancel()
+    of success: source.complete(newResponse(203, "done", @[("X-State", "ready")]))
+    when declared(grantPermit) and declared(abandonResumePermit):
+      let credit = Credit(returnPermit: restore)
+      if sendEnd in {sent, delayed}: writing.grantPermit(credit)
+    case sendEnd
+    of sent: writing.complete()
+    of failed: writing.fail(newException(system.IOError, "send"))
+    else: discard
+
+    const wire = "GET /status HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+    var reads, sends, calls: int
+    let stream = AsyncStream()
+    stream.readIntoProc = proc(s: AsyncStream, dest: pointer, cap: int): int =
+      inc reads
+      doAssert reads == 1 and cap >= wire.len
+      copyMem(dest, wire.cstring, wire.len)
+      wire.len
+    stream.writevBorrowedProc = proc(s: AsyncStream, first: pointer, size: int,
+                                    last: pointer, count: int): CpsVoidFuture =
+      inc sends
+      doAssert sends == 1
+      var head = newString(size)
+      copyMem(addr head[0], first, size)
+      if replyEnd == success:
+        doAssert head.startsWith("HTTP/1.1 203") and count == 4
+      else:
+        doAssert head.startsWith("HTTP/1.1 500") and count == "Internal Server Error".len
+      if sendEnd == raised: raise newException(system.IOError, "send raised")
+      writing
+    let endpoint: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+      inc calls
+      source
+    let connection = http1_server.handleHttp1Connection(stream, HttpServerConfig(), endpoint)
+    if sendEnd == delayed:
+      doAssert not connection.finished and sends == 1
+      writing.complete()
+    runCps(connection)
+    connection.read()
+    doAssert sends == 1 and calls == 1 and reads == 1 and stream.closed
+    if replyEnd == success: doAssert source.read().body == "done"
+    if replyEnd == cancelled: doAssert source.isCancelled
+    when declared(grantPermit) and declared(abandonResumePermit):
+      if sendEnd in {sent, delayed}:
+        # Probe only after the actual waiter has returned. A second waiter
+        # can claim and restore this grant only if the writer skipped it.
+        let probe = Continuation()
+        probe.preparePermitResume(writing)
+        probe.abandonResumePermit()
+        doAssert credit.returned == 0
+    stream.readIntoProc = nil
+    stream.writevBorrowedProc = nil
+
+  for share in [false, true]:
+    for outcome in ReplyEnd:
+      for write in SendEnd: exchange(outcome, write, share)
+  when declared(grantPermit) and declared(abandonResumePermit):
+    proc parked(immediate, shared: bool) =
+      let listener = tcpListen("127.0.0.1", 0)
+      let accepted = listener.accept()
+      let client = runCps(tcpConnect("127.0.0.1", listener.localPort))
+      let peer = runCps(accepted)
+      listener.close()
+      let credit = Credit(returnPermit: restore)
+      let write = newCpsVoidFuture()
+      if shared: write.ensureShared()
+      write.grantPermit(credit)
+      if immediate: write.complete()
+      let entered = newCpsVoidFuture()
+      var sends = 0
+      peer.writevBorrowedProc = proc(s: AsyncStream, first: pointer, size: int,
+                                     last: pointer, count: int): CpsVoidFuture =
+        inc sends
+        doAssert count == 3
+        entered.complete()
+        write
+      let handler = router:
+        post "/entry":
+          respond 200, body()
+      let connection = http1_server.handleHttp1Connection(peer,
+        HttpServerConfig(readTimeoutMs: 2000), handler)
+      doAssert not connection.finished
+      runCps(client.AsyncStream.write("POST /entry HTTP/1.1\r\nHost: test\r\n" &
+        "Content-Length: 3\r\nConnection: close\r\n\r\nabc"))
+      runCps(entered)
+      if not immediate:
+        doAssert not connection.finished
+        write.complete()
+      runCps(connection)
+      connection.read()
+      let probe = Continuation()
+      probe.preparePermitResume(write)
+      probe.abandonResumePermit()
+      doAssert sends == 1 and credit.returned == 0
+      if not client.closed: client.closeImmediately()
+      if not peer.closed: peer.closeImmediately()
+      discard getEventLoop().poll()
+      doAssert getEventLoop().userIoHandleCount == 0
+      doAssert getEventLoop().pendingTimerCount() == 0
+    for immediate in [true, false]:
+      for shared in [true, false]: parked(immediate, shared)
+  echo "PASS: ready outcomes write once and claim ordinary write permits"
+
 block testStatusMiddleware:
   let collector = newMetricsCollector(@[1.0, 5.0])
   let observe = metricsMiddleware(collector)
@@ -4309,17 +4441,114 @@ block testCompleteResponseOwnership:
   doAssert other.isCancelled and reply.headers == @[("X-Key", "changed")]
   echo "PASS: application response publication preserves aliases and terminal states"
 
+block testParkedResponses:
+  # Resume one suspended handler at a time on the same connection. Use a
+  # mix of parked reads and requests that already arrived in a pipeline.
+  proc replies(local: bool, mode: int) =
+    let listener = tcpListen("127.0.0.1", 0)
+    let accepted = listener.accept()
+    let client = runCps(tcpConnect("127.0.0.1", listener.localPort))
+    let peer = runCps(accepted)
+    listener.close()
+    let input = newBufferedReader(client.AsyncStream)
+    let cfg = HttpServerConfig(readTimeoutMs: 2000)
+    var connection: CpsVoidFuture
+    var started = newCpsVoidFuture()
+    var source: CpsFuture[HttpResponseBuilder]
+    var count, observed: int
+    var path: ByteView
+    let handler: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+      inc count
+      doAssert req.remoteAddr == "parked-peer"
+      path = req.path
+      source = newCpsFuture[HttpResponseBuilder]()
+      if count mod 3 == 0:
+        source.addCallback(proc() = inc observed)
+      if mode == 1 and count == 8: connection.cancel()
+      started.complete()
+      if count == 8:
+        if mode == 5: raise newException(system.IOError, "handler raised")
+        if mode == 6: source.fail(newException(system.IOError, "ready failure"))
+        if mode == 7: source.cancel()
+      return source
+    connection = http1_server.handleHttp1Connection(peer, cfg, handler, "parked-peer")
+    proc wire(i: int): string =
+      "GET /n-" & $i & " HTTP/1.1\r\nHost: test\r\n\r\n"
+    for i in 1..8:
+      if i == 8 and mode == 8:
+        # A read fault before dispatch must never replay the prior request.
+        peer.readIntoProc = proc(s: AsyncStream, dest: pointer, size: int): int =
+          raise newException(system.IOError, "read raised")
+        runCps(client.AsyncStream.write(wire(i)))
+        try:
+          runCps(connection)
+          connection.read()
+          doAssert false
+        except system.IOError as err:
+          doAssert err.msg == "read raised"
+        break
+      if i mod 4 == 1:
+        runCps(client.AsyncStream.write(wire(i) & wire(i+1) & wire(i+2)))
+      elif i mod 4 == 0:
+        runCps(client.AsyncStream.write(wire(i)))
+      runCps(started)
+      started = newCpsVoidFuture()
+      if i == 8 and mode in 5..7:
+        # A completed failure may already have released its input.
+        doAssert runCps(input.readLine()).startsWith("HTTP/1.1 500")
+        runCps(connection)
+        break
+      doAssert count == i and path == "/n-" & $i
+      let pending = source
+      if local and i mod 2 == 0: pending.ensureShared()
+      if i == 8 and mode in [1, 2]:
+        if mode == 2: connection.cancel()
+        doAssert connection.isCancelled
+        connection = nil
+        discard getEventLoop().poll()
+        doAssert path == "/n-8"
+        pending.complete(newResponse(200, "unused"))
+        break
+      if i == 8 and mode in [3, 4]:
+        if mode == 3: pending.fail(newException(system.IOError, "handler failure"))
+        else: pending.cancel()
+        let status = runCps(input.readLine())
+        doAssert status.startsWith("HTTP/1.1 500"), status
+        runCps(connection)
+        break
+      let text = path.toString()
+      pending.complete(newResponse(200, text))
+      doAssert runCps(input.readLine()).startsWith("HTTP/1.1 200")
+      while runCps(input.readLine()).len > 0: discard
+      doAssert runCps(input.readExact(text.len)) == text
+      doAssert pending.read().body == text
+    if not client.closed: client.closeImmediately()
+    if connection != nil and not connection.finished: runCps(connection)
+    if not peer.closed: peer.closeImmediately()
+    discard getEventLoop().poll()
+    doAssert count == (if mode == 8: 7 else: 8) and observed == 2
+    doAssert getEventLoop().userIoHandleCount == 0
+    doAssert getEventLoop().pendingTimerCount() == 0
+  let previous = localFutureDefaultEnabled()
+  for local in [true, false]:
+    setLocalFutureDefault(local)
+    for mode in 0..8: replies(local, mode)
+  setLocalFutureDefault(previous)
+  echo "PASS: pending responses keep their input across pipelining, promotion and cancellation"
+
 block testSocketExchange:
   # Enter through a real read watch. The first messages finish inline.
   # The last one hands both spans to a simulated blocked transport.
-  type CancelSite = enum insideWrite, pendingWrite, insideHandler, pendingHandler, finishNormally
+  type ExchangeEnd = enum insideWrite, pendingWrite, insideHandler, pendingHandler,
+      raisedWrite, failedWrite, failedDrain, finishNormally, promoteBefore,
+      promoteAfter, cancelWrite, keepListeners
   proc proceed(req: HttpRequest, next: HttpHandler, gate: CpsVoidFuture):
       CpsFuture[HttpResponseBuilder] {.cps.} =
     await gate
     return await next(req)
 
   type ReplyKind = enum routeReply, delayedReply, readyFuture
-  proc exercise(site: CancelSite, kind: ReplyKind) =
+  proc exercise(site: ExchangeEnd, kind: ReplyKind) =
     let suspendHandler = kind == delayedReply
     let listener = tcpListen("127.0.0.1", 0)
     let accepted = listener.accept()
@@ -4332,7 +4561,7 @@ block testSocketExchange:
     let sending = newCpsVoidFuture()
     let drained = newCpsVoidFuture()
     var connection: CpsVoidFuture
-    var hooks, calls, sends: int
+    var hooks, calls, sends, beforeWrite, afterWrite: int
     var head, bodyBytes: pointer
     var nhead, nbody: int
     let app = router:
@@ -4391,7 +4620,13 @@ block testSocketExchange:
           nhead = size
           nbody = size2
           if site == insideWrite: connection.cancel()
+          if site == promoteBefore: drained.ensureShared()
+          if site == keepListeners:
+            drained.addCallback(proc() = inc beforeWrite)
           sending.complete()
+          if site == raisedWrite: raise newException(system.IOError, "write raised")
+          if site == failedWrite:
+            return failedVoidFuture(newException(system.IOError, "write failed"))
           drained
       runCps(client.AsyncStream.write(wire))
       if i < 4:
@@ -4415,11 +4650,19 @@ block testSocketExchange:
       doAssert connection.isCancelled
       discard getEventLoop().poll()
       doAssert sends == 0
+    elif site in {raisedWrite, failedWrite}:
+      runCps(sending)
+      runCps(connection)
+      connection.read()
+      doAssert peer.closed and sends == 1 and calls == 4
     else:
       runCps(sending)
       doAssert sends == 1 and not drained.finished
       if site == pendingWrite: connection.cancel()
-      if site != finishNormally:
+      if site == promoteAfter: drained.ensureShared()
+      if site == keepListeners:
+        drained.addCallback(proc() = inc afterWrite)
+      if site in {insideWrite, pendingWrite}:
         doAssert connection.isCancelled
         connection = nil
       let expected = prefix & "value-4"
@@ -4429,8 +4672,16 @@ block testSocketExchange:
       doAssert nhead == expectedHead.len and nbody == expected.len
       doAssert equalMem(head, unsafeAddr expectedHead[0], nhead)
       doAssert equalMem(bodyBytes, unsafeAddr expected[0], nbody)
-      drained.complete()
-      if site == finishNormally:
+      if site in {failedDrain, cancelWrite}:
+        if site == cancelWrite: drained.cancel()
+        else: drained.fail(newException(system.IOError, "drain failed"))
+        runCps(connection)
+        connection.read()
+        doAssert peer.closed and sends == 1 and calls == 4
+      else:
+        drained.complete()
+      if site == keepListeners: doAssert beforeWrite == 1 and afterWrite == 1
+      if site in {finishNormally, promoteBefore, promoteAfter, keepListeners}:
         doAssert not connection.finished
         client.closeImmediately()
         runCps(connection)
@@ -4448,7 +4699,7 @@ block testSocketExchange:
   for local in [true, false]:
     setLocalFutureDefault(local)
     for kind in ReplyKind:
-      for site in CancelSite:
+      for site in ExchangeEnd:
         if kind == delayedReply and site == insideHandler: continue
         if kind != delayedReply and site == pendingHandler: continue
         exercise(site, kind)
@@ -4503,6 +4754,80 @@ block testCancelDuringExchange:
   for stage in 0 .. 2: check(stage)
   echo "PASS: a cancelled pipelined connection stops at its current operation"
 
+when declared(isUniqueRef):
+  block testOwnerBeforeAwait:
+    # First stall the pipeline so the connection handle exists. During the
+    # next request, cancel it inside the call that creates a pending result.
+    # Inspect the stream's ownership only. Never read unowned byte pointers.
+    type
+      OwnerCase = ref object
+        task, first, send: CpsVoidFuture
+        response: CpsFuture[HttpResponseBuilder]
+        receives, calls, sends: int
+        inHandler: bool
+
+    proc beginCase(stream: AsyncStream, state: OwnerCase) =
+      const wire = "GET /a HTTP/1.1\r\nHost: test\r\n\r\n" &
+                   "GET /b HTTP/1.1\r\nHost: test\r\n\r\n"
+      stream.readIntoProc = proc(s: AsyncStream, dest: pointer, cap: int): int =
+        inc state.receives
+        doAssert state.receives == 1 and cap >= wire.len
+        copyMem(dest, wire.cstring, wire.len)
+        wire.len
+      stream.writevBorrowedProc = proc(s: AsyncStream, header: pointer, count: int,
+          body: pointer, size: int): CpsVoidFuture =
+        inc state.sends
+        if state.sends == 1: return state.first
+        doAssert state.sends == 2 and not state.inHandler
+        state.task.cancel()
+        state.send
+      let action: HttpHandler = proc(req: HttpRequest): CpsFuture[HttpResponseBuilder] =
+        inc state.calls
+        if state.inHandler and state.calls == 2:
+          state.task.cancel()
+          return state.response
+        completedFuture(newResponse(200, req.path))
+      state.task = http1_server.handleHttp1Connection(stream, HttpServerConfig(), action)
+      doAssert state.calls == 1 and not state.task.finished
+      state.first.complete()
+      state.first = nil
+      doAssert state.task.isCancelled
+      state.task = nil
+
+    proc exercise(inHandler, shared: bool, outcome: int) =
+      let state = OwnerCase(first: newCpsVoidFuture(), send: newCpsVoidFuture(),
+                            response: newCpsFuture[HttpResponseBuilder](), inHandler: inHandler)
+      if shared:
+        state.send.ensureShared()
+        state.response.ensureShared()
+      let stream = AsyncStream()
+      doAssert isUniqueRef(stream)
+      beginCase(stream, state)
+      doAssert state.calls == 2 and state.sends == (if inHandler: 1 else: 2)
+      doAssert not isUniqueRef(stream), "pending child needs the exchange until delivery"
+      template settle(future, success: untyped) =
+        case outcome
+        of 0: success
+        of 1: future.fail(newException(system.IOError, "late failure"))
+        else: future.cancel()
+      if inHandler:
+        settle(state.response, state.response.complete(newResponse(204)))
+      else:
+        settle(state.send, state.send.complete())
+      discard getEventLoop().poll()
+      doAssert state.receives == 1 and state.calls == 2
+      doAssert state.sends == (if inHandler: 1 else: 2)
+      doAssert isUniqueRef(stream), "settled child must release its exchange"
+    let previous = localFutureDefaultEnabled()
+    for local in [true, false]:
+      setLocalFutureDefault(local)
+      for inHandler in [false, true]:
+        for shared in [false, true]:
+          for outcome in 0 .. 2:
+            exercise(inHandler, shared, outcome)
+    setLocalFutureDefault(previous)
+    echo "PASS: pending handlers and writes retain the exchange across cancellation before await"
+
 block testRepeatedRequestLayouts:
   # Drive the public connection API. Chunks can contain multiple requests,
   # a partial message, or a changing mix of both on the same connection.
@@ -4510,6 +4835,8 @@ block testRepeatedRequestLayouts:
     chunks: seq[string]
     next: int
     wire: string
+    calls: int
+    entered, wake: CpsVoidFuture
 
   proc receive(s: AsyncStream, dest: pointer, size: int): int =
     let session = Session(s)
@@ -4548,9 +4875,158 @@ block testRepeatedRequestLayouts:
   doAssert exchange(@[base, base, fresh], echoFields) == expected
   doAssert exchange(@[base, base, fresh[0 .. ^4], fresh[^3 .. ^1]], echoFields) == expected
   doAssert exchange(@[base, base, fresh[0 .. ^2], fresh[^1 .. ^1]], echoFields) == expected
+  # Repeat names without a fixed wire layout, including changes in
+  # order and length around the boundary for a remembered token.
+  for width in [1, 2, 7, 8, 15, 16, 17, 30, 31, 32, 33, 63]:
+    let name = repeat('a', width)
+    let name1 = base.replace("X-Key:", name & ": x\r\nX-Key:")
+    let name2 = base.replace("X-Key:", name & ": longer\r\nX-Key:")
+    let name3 = fresh.replace("X-Key:", name & "b: extra\r\nX-Key:")
+    doAssert exchange(@[name1, name2, name3], echoFields) == expected
+    doAssert exchange(@[name1 & name2 & name3], echoFields) == expected
+    let badName = name2.replace(name & ":", name & " :")
+    let extraHost = name2.replace(name & ": longer", "Host: x")
+    let badValue = name2.replace("longer", "bad\x01value")
+    for bad in [badName, extraHost, badValue]:
+      let wire = exchange(@[name1, bad, fresh], echoFields)
+      doAssert wire.startsWith(reply & "HTTP/1.1 400 ") and not wire.contains("bdefghi34")
+
   let longer = base.replace("Length: 2", "Length: 3") & "3"
   doAssert exchange(@[base & base & longer & fresh], echoFields) ==
     reply & reply & head.replace(": 9", ": 10") & "aabckey123" & head & "bdefghi34"
+  # Separate reads map the third request at offset zero. Change the
+  # bytes again at that same offset, grow and shrink the body with one
+  # digit, then leave a shifted request and return to the original start.
+  let short = fresh.replace("Length: 2", "Length: 0")[0 .. ^3]
+  let text3 = head.replace(": 9", ": 10") & "aabckey123"
+  let text0 = head.replace(": 9", ": 7") & "bdefghi"
+  doAssert exchange(@[base, base, fresh, base, longer, short, longer & fresh, base, fresh],
+      echoFields) == expected & reply & text3 & text0 & text3 & head & "bdefghi34" &
+      reply & head & "bdefghi34"
+
+  # A changed layout may have the same total byte count and reader. A
+  # complete parse must prevent any stale offsets on the next fast path.
+  let moved = fresh.replace("Host: def" & "\r\nX-Key: ghi", "X-Key: ghi" & "\r\nHost: def")
+  doAssert moved.len == base.len and moved != fresh
+  doAssert exchange(@[base, base, fresh, base, moved, moved, moved, base, base, base],
+      echoFields) == expected & reply & repeat(head & "bdefghi34", 3) & repeat(reply, 3)
+
+  # An empty chunk forces a real read wait. Exercise a first wait before
+  # any bytes, then waits between, inside and immediately after messages
+  # of an already learned layout. echoFields checks the peer on every call.
+  proc receiveOrPause(s: AsyncStream, dest: pointer, size: int): int =
+    let session = Session(s)
+    if session.next < session.chunks.len and session.chunks[session.next].len == 0:
+      inc session.next
+      return -1
+    receive(s, dest, size)
+
+  proc pauseRead(s: AsyncStream): CpsVoidFuture =
+    let session = Session(s)
+    inc session.calls
+    session.entered.complete()
+    session.wake
+
+  proc pendingPeer(chunks: seq[string], before, after: string, app: HttpHandler) =
+    let session = Session(chunks: chunks, readIntoProc: receiveOrPause,
+      waitReadableProc: pauseRead, writeProc: transmit, wake: newCpsVoidFuture(),
+      entered: newCpsVoidFuture())
+    let connection = http1_server.handleHttp1Connection(session,
+      HttpServerConfig(initialReadBufferBytes: 4096), app, "peer")
+    # A pipelined pair can legitimately yield before the planned wait.
+    runCps(session.entered)
+    doAssert not connection.finished and session.calls == 1
+    doAssert session.wire == before
+    session.wake.complete()
+    runCps(connection)
+    connection.read()
+    doAssert session.closed and session.calls == 1
+    doAssert session.wire == before & after
+
+  let warmed = repeat(reply, 4)
+  let changed = head & "bdefghi34"
+  pendingPeer(@["", base, base, base, base, fresh], "", warmed & changed, echoFields)
+  pendingPeer(@[base, base, base, base, "", fresh, base, fresh],
+              warmed, changed & reply & changed, echoFields)
+  pendingPeer(@[base, base, base, base, fresh[0 .. ^2], "", fresh[^1 .. ^1], base, fresh],
+              warmed, changed & reply & changed, echoFields)
+  pendingPeer(@[base, base, base, base & fresh, "", fresh, base],
+              warmed & changed, changed & reply, echoFields)
+
+  # A variable body still obeys this connection's limit. Zero and negative
+  # settings mean unlimited. A same-width length change must be rechecked.
+  for limit in [-1, 0, 2, 3]:
+    let session = Session(chunks: @[base, base, base, base, longer, fresh],
+      readIntoProc: receive, writeProc: transmit)
+    let connection = http1_server.handleHttp1Connection(session,
+      HttpServerConfig(maxRequestBodySize: limit), echoFields, "peer")
+    runCps(connection)
+    connection.read()
+    doAssert session.closed
+    if limit == 2:
+      doAssert session.wire.startsWith(warmed & "HTTP/1.1 413 ")
+      doAssert session.next == 5
+    else:
+      doAssert session.wire == warmed & text3 & changed
+  echo "PASS: peer identity and current body bounds survive mapped and suspended reads"
+
+  proc holdMappedInputs() =
+    # The fourth handler keeps the input alive through a suspension.
+    # Only once its pending write settles may the next read reuse it.
+    let stream = Session(chunks: @[base, base, base, fresh, longer, fresh],
+                         readIntoProc: receive, wake: newCpsVoidFuture(),
+                         entered: newCpsVoidFuture())
+    let drain = newCpsVoidFuture()
+    let sending = newCpsVoidFuture()
+    var writes: int
+    var capturedHead, capturedBody: pointer
+    var headLen, bodyLen: int
+    let app = router:
+      post "/save/{id}":
+        let session = Session(req.stream)
+        inc session.calls
+        if session.calls == 4:
+          session.entered.complete()
+          await session.wake
+          doAssert pathParams["id"] == "b" and header("X-Key") == "ghi"
+          doAssert req.remoteAddr == "peer" and body() == "34"
+        respond 200, body(), @[("X-Key", header("X-Key").toString())]
+    stream.writevBorrowedProc = proc(s: AsyncStream, first: pointer, size: int,
+                                    second: pointer, n: int): CpsVoidFuture =
+      let expected = ["12", "12", "12", "34", "123", "34"][writes]
+      inc writes
+      doAssert n == expected.len and equalMem(second, unsafeAddr expected[0], n)
+      if writes == 4:
+        capturedHead = first
+        headLen = size
+        capturedBody = second
+        bodyLen = n
+        sending.complete()
+        return drain
+      completedVoidFuture()
+    let cfg = HttpServerConfig(initialReadBufferBytes: 4096)
+    let connection = http1_server.handleHttp1Connection(stream, cfg, app, "peer")
+    runCps(stream.entered)
+    doAssert not connection.finished and stream.next == 4 and stream.calls == 4 and writes == 3
+    stream.wake.complete()
+    runCps(sending)
+    doAssert not connection.finished and stream.next == 4 and stream.calls == 4 and writes == 4
+    let expectedHead = "HTTP/1.1 200 OK\r\nX-Key: ghi\r\nContent-Length: 2\r\n\r\n"
+    doAssert headLen == expectedHead.len and bodyLen == 2
+    doAssert equalMem(capturedHead, unsafeAddr expectedHead[0], headLen)
+    doAssert equalMem(capturedBody, "34".cstring, bodyLen)
+    drain.complete()
+    runCps(connection)
+    connection.read()
+    doAssert stream.closed and stream.next == 6 and stream.calls == 6 and writes == 6
+    stream.writevBorrowedProc = nil
+
+  let initialPolicy = localFutureDefaultEnabled()
+  for local in [true, false]:
+    setLocalFutureDefault(local)
+    holdMappedInputs()
+  setLocalFutureDefault(initialPolicy)
+
   let legal = base.replace("key", "k\ty")
   doAssert exchange(@[base, base, legal], echoFields) == reply & reply & head & "aabck\ty12"
   for bad in [base.replace("/a ", "/\x01 "), base.replace("abc", "   "),
