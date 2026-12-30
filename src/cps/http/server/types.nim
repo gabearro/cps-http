@@ -146,6 +146,7 @@ type
     running*: bool
     boundPort*: int
     connGroup*: TaskGroup
+    startingConnections*: int  # synchronous handlers entered before spawn
     acceptStopSignal*: CpsVoidFuture
     shutdownStarted*: bool
     onStartCallbacks*: seq[proc()]
@@ -154,6 +155,8 @@ type
       idleWorker*: IdleTcpWorker
       idleTimer*: TimerHandle
       idleIntervalMs*: int
+      when declared(watchReadyTcp):
+        idleMaxBatch*: int
 
 template initView(dest: var ByteView, size: int, first: untyped) =
   # Every exit initializes both scalar fields. Keep the address expression
@@ -1014,6 +1017,23 @@ when declared(IdleTcpWorker):
       raise newException(ValueError, "Invalid idle HTTP/1 handoff configuration")
     server.idleWorker = group.openIdleTcpWorker(worker)
     server.idleIntervalMs = intervalMs
+    when declared(watchReadyTcp):
+      server.idleMaxBatch = 0
+
+  when declared(watchReadyTcp):
+    proc enableReadySharing*(server: HttpServer, group: ReadyTcpGroup,
+                             worker: int, maxBatch = 1) =
+      ## Before start, opt in interchangeable plain HTTP/1 workers. A
+      ## worker about to sleep may take readable sockets at clean message
+      ## boundaries. No timer is installed. The same ownership constraints
+      ## as enableIdleHandoff apply. Each MT worker supports one such group.
+      if server.running or server.shutdownStarted or server.idleWorker != nil or
+          server.config.useTls or server.config.enableHttp3 or
+          maxBatch notin 1 .. MaxIdleTcpBatch:
+        raise newException(ValueError, "Invalid HTTP/1 readiness sharing configuration")
+      server.idleWorker = group.openIdleTcpWorker(worker)
+      server.idleIntervalMs = 0
+      server.idleMaxBatch = maxBatch
 
   proc disableIdleHandoff*(server: HttpServer) =
     ## Stop accepting handoffs and leave live requests on their own workers.

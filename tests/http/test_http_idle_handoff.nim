@@ -8,7 +8,10 @@ when defined(linux) or defined(macosx):
   from cps/private/socket_stream import isWriting
   from std/posix import setsockopt, SOL_SOCKET, SO_SNDBUF, SO_RCVBUF
 
-  var group = newIdleTcpGroup(2, slotsPerWorker = 64, stallMs = 8)
+  when declared(testReadySharing):
+    var group = newReadyTcpGroup(2, slotsPerWorker = 64)
+  else:
+    var group = newIdleTcpGroup(2, slotsPerWorker = 64, stallMs = 8)
   var service {.threadvar.}: HttpServer
   var lifetime {.threadvar.}: CpsVoidFuture
   var held {.threadvar.}: CpsVoidFuture
@@ -59,7 +62,10 @@ when defined(linux) or defined(macosx):
           respond 200, largeBody()
       service = newHttpServer(routes, host = "127.0.0.1", port = 0,
         enableHttp2 = false, deferAcceptSeconds = 0)
-      service.enableIdleHandoff(group, id, intervalMs = 1)
+      when declared(testReadySharing):
+        service.enableReadySharing(group, id, maxBatch = 8)
+      else:
+        service.enableIdleHandoff(group, id, intervalMs = 1)
       service.bindAndListen()
       lifetime = service.start()
       ports[id].store(service.getPort(), moRelease)

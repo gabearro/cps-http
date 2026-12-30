@@ -64,8 +64,16 @@ proc serveAcceptedTls(server: HttpServer, handshake: CpsFuture[tls_server.TlsSer
       if not serving.finished: serving.cancel()
     await serving
 
+proc hasConnectionRoom(server: HttpServer): bool {.inline.} =
+  let limit = server.config.maxConnections
+  limit <= 0 or server.connGroup.activeCount < limit - server.startingConnections
+
 proc trackAcceptedConnection(server: HttpServer, client: TcpStream,
                              tlsCtx: tls_server.TlsServerContext) =
+  # A first handler can run a nested turn before spawn registers its task.
+  # Reserve this place for both listener and peer admission in that turn.
+  inc server.startingConnections
+  defer: dec server.startingConnections
   when declared(IdleTcpWorker):
     if server.idleWorker != nil:
       discard server.idleWorker.enrollIdleTcp(client)
@@ -96,22 +104,27 @@ proc trackAcceptedConnection(server: HttpServer, client: TcpStream,
 
 when declared(IdleTcpWorker):
   proc startIdleHandoff(server: HttpServer) =
-    # One bounded probe per timer. Never run two claims recursively, even
-    # if a synchronously entered handler runs a nested reactor turn.
+    proc acceptPeer(client: TcpStream) =
+      try:
+        server.trackAcceptedConnection(client, nil)
+      except CatchableError as err:
+        client.closeImmediately()
+        if server.running:
+          server.running = false
+          if not server.acceptStopSignal.finished: server.acceptStopSignal.fail(err)
+
+    when declared(watchReadyTcp):
+      if server.idleMaxBatch > 0:
+        proc available(): bool =
+          server.running and server.idleWorker != nil and server.hasConnectionRoom()
+        server.idleWorker.watchReadyTcp(server.idleMaxBatch, available, acceptPeer)
+        return
+
+    # Compatibility mode. Rearm only after the synchronous handler returns.
     proc pulse() =
       if not server.running or server.idleWorker == nil: return
-      let room = server.config.maxConnections <= 0 or
-        server.connGroup.activeCount < server.config.maxConnections
-      let client = server.idleWorker.takeIdleTcp(room)
-      if client != nil:
-        try:
-          server.trackAcceptedConnection(client, nil)
-        except CatchableError as err:
-          client.closeImmediately()
-          if server.running:
-            server.running = false
-            if not server.acceptStopSignal.finished: server.acceptStopSignal.fail(err)
-          return
+      let client = server.idleWorker.takeIdleTcp(server.hasConnectionRoom())
+      if client != nil: acceptPeer(client)
       if server.running and server.idleWorker != nil:
         server.idleTimer = getEventLoop().registerTimer(server.idleIntervalMs, pulse)
     server.idleTimer = getEventLoop().registerTimer(server.idleIntervalMs, pulse)
@@ -611,7 +624,7 @@ proc start*(server: HttpServer): CpsVoidFuture {.cps.} =
         client.closeImmediately()
         return
       # Apply a hard cap on concurrent active connections.
-      if server.config.maxConnections > 0 and server.connGroup.activeCount >= server.config.maxConnections:
+      if not server.hasConnectionRoom():
         client.closeImmediately()
         return
 

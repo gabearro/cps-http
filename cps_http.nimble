@@ -27,6 +27,7 @@ task testWebRtc, "WebRTC data channels, HTTP signaling and cancellation on loopb
 
 const httpSuites = [
   "compression", "http_dsl", "http_server", "http_shutdown_owner", "http_idle_handoff",
+  "http_idle_ready", "http_idle_batch",
   "http_exchange", "http_exchange_lifetime", "http_exchange_offsets", "http_fixed_reply", "private_reply",
   "layout_plans", "field_capacity", "pool_eviction",
   "qpack_capacity", "h2_adapter_queue", "h2_writer_queue", "h3_datagram_queue", "ws_hardening"
