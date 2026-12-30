@@ -9,7 +9,8 @@ when declared(newLeaseTcpGroup):
   from cps/private/socket_stream import isWriting
   from std/posix import setsockopt, SOL_SOCKET, SO_SNDBUF, SO_RCVBUF
 
-  var group = newLeaseTcpGroup(2, slotsPerWorker = 64)
+  import ./lease_policy
+  var group = testLeaseGroup(2, slotsPerWorker = 64)
   var service {.threadvar.}: HttpServer
   var lifetime {.threadvar.}: CpsVoidFuture
   var held {.threadvar.}: CpsVoidFuture
@@ -87,7 +88,7 @@ when declared(newLeaseTcpGroup):
           respond 200, "released"
       service = newHttpServer(routes, host = "127.0.0.1", port = 0,
         enableHttp2 = false, deferAcceptSeconds = 0)
-      service.enableLeaseSharing(group, id, maxBatch = 4)
+      service.enableLeaseSharing(group, id, maxBatch = testLeaseBudget(4))
       service.bindAndListen()
       lifetime = service.start()
       ports[id].store(service.getPort(), moRelease)

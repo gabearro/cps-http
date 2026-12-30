@@ -216,6 +216,15 @@ let group = newLeaseTcpGroup(runtime.ioShardCount)
 server.enableLeaseSharing(group, shardId, maxBatch = 1)
 ```
 
+For experimental owner preference, import `cps/io/tcp` and use
+`newProgressTcpGroup(runtime.ioShardCount)` if available. The HTTP
+setup stays the same. A helper checks the exact readable wait again
+on a later spare turn, unless an unchanged selected backlog already
+shows excess work. With `maxBatch = MaxIdleTcpBatch` a helper can
+take further work from that backlog while it has capacity, no local
+work is ready and the owner's selected batch remains unchanged.
+No heartbeat or elapsed stall estimate is required.
+
 Use the same handlers, limits and trust policy on all workers. The same
 restrictions on TLS, upgrades and connection state apply as for handoff.
 Finish every stream operation before returning from a handler. Keep
@@ -242,6 +251,10 @@ two requests on opposite sides of the peer task's registration.
 The [pipeline and error test](../tests/http/test_http_idle_lease_errors.nim)
 checks that timers and callbacks run during a long burst and that a
 failed handler or malformed request ends only its own connection.
+
+Run the same lease tests with `-d:TestProgressBatch=1` and
+`-d:TestProgressBatch=16` to check the two progress settings. These
+are test flags. The default tests exercise eager leases.
 
 ## Invariants
 

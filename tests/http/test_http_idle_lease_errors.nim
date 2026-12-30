@@ -8,7 +8,8 @@ when declared(newLeaseTcpGroup):
   import cps/http/server/server
 
   const Count = 96
-  var group = newLeaseTcpGroup(2, slotsPerWorker = 8)
+  import ./lease_policy
+  var group = testLeaseGroup(2, slotsPerWorker = 8)
   var service {.threadvar.}: HttpServer
   var lifetime {.threadvar.}: CpsVoidFuture
   var port, stopped, calls, atCallback, atTimer: Atomic[int]
@@ -52,7 +53,7 @@ when declared(newLeaseTcpGroup):
       service = newHttpServer(handler, host = "127.0.0.1", port = 0,
         enableHttp2 = false, deferAcceptSeconds = 0, readTimeoutMs = 0,
         initialReadBufferBytes = 8192, trustedForwardedHeaders = true)
-      service.enableLeaseSharing(group, id, maxBatch = 8)
+      service.enableLeaseSharing(group, id, maxBatch = testLeaseBudget(8))
       service.bindAndListen()
       lifetime = service.start()
       if id == 0: port.store(service.getPort(), moRelease)
