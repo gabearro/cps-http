@@ -14,6 +14,8 @@ import cps/io/buffered
 import cps/io/timeouts
 import ./types
 from ./types {.all.} as replySlots import resetBorrowed
+when declared(LeaseTcpGroup):
+  from ./types {.all.} as leaseStorage import leaseSlot
 import ./private/response_fields
 import ./private/http1_framing
 import ./private/header_name
@@ -1828,3 +1830,110 @@ proc handleHttp1Connection*(stream: AsyncStream, config: HttpServerConfig,
     TcpStream(stream).closeImmediately()
   else:
     stream.close()
+
+when declared(LeaseTcpGroup):
+  type LeaseInput = ref object of RootObj
+    drive: DriveRead
+    entry: HttpHandler
+    initialStorage: uint64
+
+  proc resumeLease(client: TcpStream, drive: DriveRead): CpsVoidFuture {.cps.} =
+    # The inline driver has already consumed the first read and published
+    # its exact phase. Start there, including a partial parse or write.
+    # The peer owns every outstanding operation through completion. Further
+    # reads in this lease are only for bytes already in the pipeline.
+    while true:
+      if client.closed or client.leaseStopped(): return
+      if drive.current().needsParser():
+        discard await drive.current().parsedFut
+        if client.closed or client.leaseStopped(): return
+        drive.current().finishParse()
+      if drive.current().dispatchFromFrame(drive):
+        if client.closed or client.leaseStopped(): return
+        try:
+          if drive.current().pendingResponse():
+            await awaitResponse(drive)
+        except CatchableError:
+          drive.current().responseFailed()
+      if client.closed or client.leaseStopped(): return
+      if drive.current().writeFromFrame(drive):
+        try:
+          if drive.current().takeWriteHold():
+            await awaitWrite(drive)
+          else:
+            await drive.current().writing
+          drive.current().writing = nil
+        except CatchableError:
+          drive.current().phase = done
+      if client.closed or client.leaseStopped(): return
+      if drive.current().endTurn(): break
+      if drive.current().reader.available == 0:
+        client.returnLease()
+        return
+      if drive.current().beginTurn():
+        await yieldPipeline()
+
+    if drive.current().layout.parsed.statusCode != 0:
+      try:
+        await drive.current().sendParseError()
+      except CatchableError:
+        discard
+    if drive.current().phase == sentClose:
+      client.closeImmediately()
+    else:
+      client.close()
+
+  proc prepareLease(server: HttpServer, client: TcpStream, peerIp: string): LeaseInput =
+    # Remove the spare before invoking application code. A nested callback
+    # cannot reuse this exchange, even when it disables the service.
+    if server.leaseSlot() != nil:
+      result = LeaseInput(move(server.leaseSlot()))
+    if result != nil and result.entry == server.handler and peerIp.len == 0 and
+        result.drive.current().config == server.config:
+      let x = addr result.drive.current()
+      x.stream = client
+      x.reader.stream = client
+      return
+    result = LeaseInput(entry: server.handler,
+      drive: driveInput(client, server.config, server.handler, peerIp))
+    result.initialStorage = result.drive.current().reader.startGeneration()
+
+  proc recycleLease(server: HttpServer, spare: LeaseInput) =
+    when declared(isUniqueRef):
+      if server.idleWorker == nil or server.leaseSlot() != nil: return
+      let x = addr spare.drive.current()
+      assert x.phase == nextRequest and x.reader.available == 0
+      assert x.writing == nil and x.response == nil and x.parsedFut == nil
+      assert x.failure == nil
+      # One unusually large request or response must not permanently
+      # enlarge the worker's spare. A changed input generation means
+      # the initial storage grew or was given to another operation.
+      if x.reader.startGeneration() != spare.initialStorage: return
+      when compiles(x.output.bytes.capacity):
+        if x.output.bytes.capacity > 8 * 1024: return
+      else:
+        if x.output.bytes.len > 8 * 1024: return
+      # Retain only the validated pattern, input storage, router and
+      # formatting scratch. The packet, peer and request references belong
+      # to this lease. An escaped reader must keep its own closed view.
+      reset(x.layout.parsed)
+      x.stream = nil
+      if not isUniqueRef(x.reader) or x.reader.atEof(): return
+      x.reader.stream = nil
+      x.turn = default(PipelineTurn)
+      server.leaseSlot() = spare
+
+  proc startLeasedHttp1(server: HttpServer, client: TcpStream,
+                        peerIp: string): CpsVoidFuture =
+    # Normal leases enter the same parser, dispatch and send routine as an
+    # owner read callback. A nil result means this entire visit ended here.
+    template interrupted(): bool = client.closed or client.leaseStopped()
+    if interrupted(): return
+    let spare = server.prepareLease(client, peerIp)
+    let x = addr spare.drive.current()
+    let complete = service(x[], x.reader, spare.drive.keep, interrupted)
+    if interrupted(): return
+    if not complete:
+      return resumeLease(client, spare.drive)
+    client.returnLease()
+    if peerIp.len == 0: server.recycleLease(spare)

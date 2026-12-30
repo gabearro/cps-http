@@ -203,6 +203,46 @@ before issuing a final request on the transferred socket. The
 same protocol without a heartbeat. The [capacity test](../tests/http/test_http_idle_batch.nim)
 holds responses pending and disables sharing inside a new handler.
 
+## Optional HTTP/1 execution leases
+
+On Linux with native epoll and a runtime exposing `newLeaseTcpGroup`,
+plain HTTP/1 servers can share request execution while the original
+reactor keeps each connection. Construct one group before starting the
+workers and enable it on each participating server before `start()`.
+
+```nim
+let group = newLeaseTcpGroup(runtime.ioShardCount)
+# In each MT worker's startup callback, using its local server and shard ID
+server.enableLeaseSharing(group, shardId, maxBatch = 1)
+```
+
+Use the same handlers, limits and trust policy on all workers. The same
+restrictions on TLS, upgrades and connection state apply as for handoff.
+Finish every stream operation before returning from a handler. Keep
+request views, readers and streams local to the current request.
+
+A helper runs the HTTP/1 parser, middleware and response writer on its
+own reactor. A complete inline exchange uses a local scratch slot. The
+helper drops the previous message, stream and peer before reuse and
+discards the slot if another reference still owns the reader. A partial
+message, a suspended handler or a blocked write keeps its exchange until
+the operation finishes. A buffered pipeline stays on the helper and uses
+the ordinary scheduling budget. The helper returns the lease after the
+last response and an empty input buffer.
+
+Shutdown revokes outstanding leases. An application future may finish
+after its connection has been cancelled. Its input remains alive until
+that future settles and a late reply cannot start a second write.
+
+The [lease test](../tests/http/test_http_idle_lease.nim) exercises repeated
+service during one interruption, reader retention, partial input,
+backpressure and owner resumption. The
+[cancellation test](../tests/http/test_http_idle_lease_cancel.nim) cancels
+two requests on opposite sides of the peer task's registration.
+The [pipeline and error test](../tests/http/test_http_idle_lease_errors.nim)
+checks that timers and callbacks run during a long burst and that a
+failed handler or malformed request ends only its own connection.
+
 ## Invariants
 
 - A parser never consumes bytes belonging to the next request or frame.

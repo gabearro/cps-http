@@ -18,6 +18,8 @@ import cps/quic/streams as quic_streams
 import cps/quic/types as quic_types
 import ./types
 import ./http1
+when declared(LeaseTcpGroup):
+  from ./http1 {.all.} as leaseInput import startLeasedHttp1
 import ./http2
 import ./http3 as http3_server
 from ./http3 import Http3ProtocolViolation
@@ -68,8 +70,8 @@ proc hasConnectionRoom(server: HttpServer): bool {.inline.} =
   let limit = server.config.maxConnections
   limit <= 0 or server.connGroup.activeCount < limit - server.startingConnections
 
-proc trackAcceptedConnection(server: HttpServer, client: TcpStream,
-                             tlsCtx: tls_server.TlsServerContext) =
+proc trackOwnedConnection(server: HttpServer, client: TcpStream,
+                          tlsCtx: tls_server.TlsServerContext) =
   # A first handler can run a nested turn before spawn registers its task.
   # Reserve this place for both listener and peer admission in that turn.
   inc server.startingConnections
@@ -101,6 +103,41 @@ proc trackAcceptedConnection(server: HttpServer, client: TcpStream,
   # The first request can invoke a handler synchronously, before spawn.
   # Don't strand a connection if the handler reentered shutdown.
   if server.shutdownStarted and not accepted.finished: accepted.cancel()
+
+when declared(LeaseTcpGroup):
+  proc trackPendingLease(server: HttpServer, client: TcpStream, task: CpsVoidFuture) =
+    # Keep these captures out of inline visits. A revoked lease is
+    # cancelled on the peer, which owns both the task and its callbacks.
+    if task.finished:
+      client.close()
+    else:
+      task.addCallback(proc() = client.close())
+      client.setLeaseCancellation(proc() =
+        if not task.finished: task.cancel())
+    server.connGroup.spawn(task)
+    if server.shutdownStarted and not task.finished: task.cancel()
+
+  proc trackLeasedConnection(server: HttpServer, client: TcpStream) =
+    inc server.startingConnections
+    defer: dec server.startingConnections
+    let peerIp =
+      if server.config.trustedForwardedHeaders: remoteIp(client)
+      else: ""
+    let task = server.startLeasedHttp1(client, peerIp)
+    if task != nil:
+      server.trackPendingLease(client, task)
+    elif not client.closed:
+      # Cancellation can win before the first read or during an inline
+      # handler. The lease has no task in the group to perform cleanup.
+      client.close()
+
+proc trackAcceptedConnection(server: HttpServer, client: TcpStream,
+                             tlsCtx: tls_server.TlsServerContext) =
+  when declared(LeaseTcpGroup):
+    if client.isLeased():
+      server.trackLeasedConnection(client)
+      return
+  server.trackOwnedConnection(client, tlsCtx)
 
 when declared(IdleTcpWorker):
   proc startIdleHandoff(server: HttpServer) =

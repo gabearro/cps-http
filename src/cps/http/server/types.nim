@@ -15,6 +15,15 @@ import cps/io/streams
 import cps/io/buffered
 import ./private/header_name
 
+when declared(onThreadDestruction):
+  proc onCacheExit(drop: proc() {.nimcall, gcsafe, raises: [].}): bool =
+    # Older runtime versions use Nim's native thread-exit registry.
+    when declared(tryRegisterThreadCache):
+      tryRegisterThreadCache(drop)
+    else:
+      onThreadDestruction(drop)
+      true
+
 when not declared(cpsAwaitVia):
   template cpsAwaitVia(adapter: typed) {.pragma.}
 
@@ -157,6 +166,14 @@ type
       idleIntervalMs*: int
       when declared(watchReadyTcp):
         idleMaxBatch*: int
+      when declared(LeaseTcpGroup):
+        # A local, empty HTTP/1 exchange. Its concrete type belongs to
+        # http1, which imports this module. Only that driver fills the slot.
+        spareLease: RootRef
+
+when declared(LeaseTcpGroup):
+  proc leaseSlot(server: HttpServer): var RootRef {.inline.} =
+    server.spareLease
 
 template initView(dest: var ByteView, size: int, first: untyped) =
   # Every exit initializes both scalar fields. Keep the address expression
@@ -514,8 +531,10 @@ when declared(isUniqueRef):
       storage[] = ""
     when declared(onThreadDestruction):
       if bodyCleanup == bcUnused:
+        if not onCacheExit(dropBodySlot):
+          bodyCleanup = bcReleased
+          return false
         bodyCleanup = bcRegistered
-        onThreadDestruction(dropBodySlot)
     spareBody = move(storage)
     true
 
@@ -1035,10 +1054,29 @@ when declared(IdleTcpWorker):
       server.idleIntervalMs = 0
       server.idleMaxBatch = maxBatch
 
+    when declared(LeaseTcpGroup):
+      proc enableLeaseSharing*(server: HttpServer, group: LeaseTcpGroup,
+                               worker: int, maxBatch = 1) =
+        ## Opt in interchangeable plain HTTP/1 workers. A peer can serve
+        ## a message and any buffered pipeline at a clean boundary. The
+        ## original worker keeps the socket. Handlers must finish all
+        ## stream operations before returning and keep no connection state
+        ## between requests. Install before start on every participating
+        ## MT reactor. Each reactor can join one readiness sharing group.
+        if server.running or server.shutdownStarted or server.idleWorker != nil or
+            server.config.useTls or server.config.enableHttp3 or
+            maxBatch notin 1 .. MaxIdleTcpBatch:
+          raise newException(ValueError, "Invalid HTTP/1 lease configuration")
+        server.idleWorker = group.openIdleTcpWorker(worker)
+        server.idleIntervalMs = 0
+        server.idleMaxBatch = maxBatch
+
   proc disableIdleHandoff*(server: HttpServer) =
-    ## Stop accepting handoffs and leave live requests on their own workers.
+    ## Stop sharing. Migrated connections stay on their current workers.
+    ## Active execution leases on this worker are revoked during teardown.
     server.idleTimer.cancel()
     let worker = move(server.idleWorker)
+    when declared(LeaseTcpGroup): server.spareLease = nil
     if worker != nil: worker.close()
 
 proc stop*(server: HttpServer) =

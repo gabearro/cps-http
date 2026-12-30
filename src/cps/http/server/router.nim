@@ -11,6 +11,8 @@ import cps/eventloop
 import cps/io/files
 import ./types
 from ./types {.all.} as replySlots import resetBorrowed
+when declared(onThreadDestruction):
+  from ./types {.all.} as routeLifetime import onCacheExit
 import ./private/response_fields
 import ./private/http1_framing
 import ../shared/compression
@@ -262,8 +264,10 @@ proc captureBytes(count, spill: int): RouteParamsOverflow =
         of ccRegistered: discard
         of ccReleased: return decodedBuffer(count)
         of ccUnused:
+          if not onCacheExit(dropCaptures):
+            captureCleanup = ccReleased
+            return decodedBuffer(count)
           captureCleanup = ccRegistered
-          onThreadDestruction(dropCaptures)
       # A callback may deliver another request before it unwinds.
       # Use independent storage if all the slots are busy.
       for slot in captureSlots.mitems:
@@ -1483,8 +1487,10 @@ when declared(CpsPoll):
       discard binding(nil, RouteParams(), RouteParams(), -1)
       when declared(onThreadDestruction):
         if nextCleanup == ccUnused:
+          if not onCacheExit(dropNext):
+            nextCleanup = ccReleased
+            return
           nextCleanup = ccRegistered
-          onThreadDestruction(dropNext)
       idleNext = move(binding)
 
   proc planNext(route: RouteEntry): NextPlan =

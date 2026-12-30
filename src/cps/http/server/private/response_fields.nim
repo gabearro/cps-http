@@ -3,6 +3,8 @@
 ## their original string parameters, including when stored as callbacks.
 import ../types
 from ../types {.all.} as replySlots import canReuseResponseFields
+when declared(onThreadDestruction):
+  from ../types {.all.} as fieldLifetime import onCacheExit
 
 ## A small, empty response header list for the next call on this thread.
 ## Only the HTTP/1 driver returns an inline response, after writing both
@@ -42,8 +44,10 @@ proc retireFields*(fields: var ResponseFields) {.inline.} =
     if size > 0 and size <= MaxFields and size > spare.capacity and not closed:
       when declared(onThreadDestruction):
         if not cleanup:
+          if not onCacheExit(dropFields):
+            closed = true
+            return
           cleanup = true
-          onThreadDestruction(dropFields)
       fields.setLen(0)
       spare = move(fields)
 
