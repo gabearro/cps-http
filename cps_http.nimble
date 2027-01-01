@@ -1,14 +1,14 @@
-version = "2.1.8"
+version = "3.0.0"
 author = "Gabriel Arrouye"
 description = "HTTP/1.1, HTTP/2 and HTTP/3 clients and servers for the CPS Nim runtime."
 license = "MIT"
 srcDir = "src"
 skipDirs = @["tests", "examples", "benchmarks", ".github"]
 
-requires "nim >= 2.0.0"
-requires "https://github.com/gabearro/cps-runtime == 2.1.7"
-requires "https://github.com/gabearro/cps-tls == 2.1.7"
-requires "https://github.com/gabearro/cps-quic == 2.1.7"
+requires "nim >= 2.4.4"
+requires "https://github.com/gabearro/cps-runtime == 3.0.0"
+requires "https://github.com/gabearro/cps-tls == 3.0.0"
+requires "https://github.com/gabearro/cps-quic == 3.0.0"
 requires "checksums >= 0.2.2"
 requires "zippy >= 0.10.0"
 

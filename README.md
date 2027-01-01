@@ -55,7 +55,7 @@ transit and a current `Date` header in each 75-byte response.
 
 ## Requirements
 
-- Nim 2.0 or newer
+- Nim 2.4.4 or newer
 - [cps-runtime](https://github.com/gabearro/cps-runtime)
 - [cps-tls](https://github.com/gabearro/cps-tls)
 - [cps-quic](https://github.com/gabearro/cps-quic)
@@ -64,7 +64,7 @@ transit and a current `Date` header in each 75-byte response.
 ## Install
 
 ```sh
-nimble install https://github.com/gabearro/cps-http@2.1.8
+nimble install https://github.com/gabearro/cps-http@3.0.0
 ```
 
 ## HTTPS client
